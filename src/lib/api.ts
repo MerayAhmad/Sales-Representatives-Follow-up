@@ -52,7 +52,17 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
 
-  const res = await fetch(url, { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(url, { ...options, headers });
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      await new Promise((r) => setTimeout(r, 700));
+      res = await fetch(url, { ...options, headers });
+    }
+  } catch {
+    throw new ApiError(0, 'تعذر الاتصال بالخادم، يرجى التحقق من اتصال الإنترنت والمحاولة مجدداً.');
+  }
+
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
   try {
@@ -62,9 +72,17 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   }
 
   if (!res.ok) {
+    const fallbackMsg =
+      res.status === 404
+        ? 'خدمة النظام غير متاحة على هذا المسار.'
+        : res.status === 413
+        ? 'حجم البيانات المرسلة أكبر من الحد المسموح.'
+        : res.status >= 500
+        ? `حدث خطأ مؤقت في الخادم (${res.status})، يرجى المحاولة مرة أخرى.`
+        : `تعذر تنفيذ الطلب (${res.status}).`;
     throw new ApiError(
       res.status,
-      typeof parsed.error === 'string' ? parsed.error : 'تعذر تنفيذ الطلب.'
+      typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error : fallbackMsg
     );
   }
 

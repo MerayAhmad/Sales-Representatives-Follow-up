@@ -84,17 +84,31 @@ export const AuthGate: React.FC<AuthGateProps> = ({ isOnline, onAuthenticated })
       setErrorMsg('يتطلب تقديم طلب إنشاء الحساب اتصالاً بالإنترنت.');
       return;
     }
+    const cleanFullName = regFullName.trim();
+    const cleanUsername = regUsername.trim().toLowerCase();
+    if (cleanFullName.length < 2) {
+      setErrorMsg('يرجى إدخال الاسم الكامل (حرفان على الأقل).');
+      return;
+    }
+    if (!/^[a-z0-9._\u0600-\u06ff-]{3,40}$/.test(cleanUsername)) {
+      setErrorMsg('اسم المستخدم يجب أن يكون بين ٣ و٤٠ حرفاً بدون مسافات.');
+      return;
+    }
+    if (regPassword.length < 6) {
+      setErrorMsg('كلمة المرور يجب أن تتكون من ٦ أحرف على الأقل.');
+      return;
+    }
     setLoading(true);
     setErrorMsg(null);
     try {
       const { user } = await registerUserAccount({
-        fullName: regFullName,
-        username: regUsername,
+        fullName: cleanFullName,
+        username: cleanUsername,
         password: regPassword,
         governorate: regGovernorate,
-        territory: regTerritory,
-        phone: regPhone,
-        email: regEmail,
+        territory: regTerritory.trim(),
+        phone: regPhone.trim(),
+        email: regEmail.trim(),
         role: regRole,
       });
       await cacheUserProfile(user);

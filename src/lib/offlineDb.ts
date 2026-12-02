@@ -62,13 +62,17 @@ export async function deleteOutboxReport(clientReportId: string): Promise<void> 
 }
 
 export async function cacheUserProfile(profile: UserProfile): Promise<void> {
-  const db = await openOfflineDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_SESSION, 'readwrite');
-    tx.objectStore(STORE_SESSION).put({ key: 'active_profile', profile });
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_SESSION, 'readwrite');
+      tx.objectStore(STORE_SESSION).put({ key: 'active_profile', profile });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Non-fatal if browser blocks IndexedDB in restricted contexts
+  }
 }
 
 export async function getCachedUserProfile(): Promise<UserProfile | null> {

@@ -19,6 +19,7 @@ if (!fs.existsSync(DATA_DIR)) {
 
 const db = new DatabaseSync(path.join(DATA_DIR, 'akbaytara.db'));
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA foreign_keys = ON;');
 
 db.exec(`
@@ -1068,6 +1069,35 @@ app.delete('/api/reports/:id', requireAuth, requireActive, (req: AuthedRequest, 
   db.prepare('DELETE FROM visit_photos WHERE report_id = ?').run(reportId);
   db.prepare('DELETE FROM visit_reports WHERE id = ?').run(reportId);
   res.json({ ok: true });
+});
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'نقطة الاتصال المطلوبة غير موجودة.' });
+});
+
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  console.error('Server request error:', req.method, req.originalUrl, err);
+  const status =
+    typeof (err as { status?: number })?.status === 'number'
+      ? (err as { status: number }).status
+      : typeof (err as { statusCode?: number })?.statusCode === 'number'
+      ? (err as { statusCode: number }).statusCode
+      : 500;
+  if (status === 413) {
+    res.status(413).json({ error: 'حجم البيانات المرسلة كبير جداً.' });
+    return;
+  }
+  if (status === 400 && err instanceof SyntaxError) {
+    res.status(400).json({ error: 'صيغة البيانات المرسلة غير صالحة.' });
+    return;
+  }
+  res.status(status >= 400 && status < 600 ? status : 500).json({
+    error: 'حدث خطأ أثناء معالجة الطلب في الخادم، يرجى المحاولة مرة أخرى.',
+  });
 });
 
 async function startServer() {
