@@ -1,0 +1,6 @@
+{
+  "name": "شام فيت الميداني — تقارير المندوبين البيطريين",
+  "description": "نظام ميداني بسيط لإدارة زيارات مندوبي الأدوية البيطرية في سوريا مع تحديد الموقع GPS والصور والعمل دون إنترنت ولوحة متابعة للمشرف.",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

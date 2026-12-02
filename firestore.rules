@@ -1,0 +1,254 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Global Helpers ---
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && request.auth.token.email == 'eng.meray.ahmad.1989@gmail.com';
+    }
+
+    function isSupervisor() {
+      return isBootstrappedAdmin() || (
+        isSignedIn() && exists(/databases/$(database)/documents/supervisors/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'fullName', 'phone', 'governorate', 'territory',
+          'role', 'isActive', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'fullName', 'phone', 'governorate', 'territory',
+          'role', 'isActive', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && data.phone is string && data.phone.size() <= 30
+        && data.governorate is string && data.governorate.size() >= 2 && data.governorate.size() <= 40
+        && data.territory is string && data.territory.size() <= 100
+        && data.role in ['rep', 'supervisor']
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSupervisorDoc(data, targetUid) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid) && data.uid == targetUid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && isValidId(data.grantedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidVisitReport(data) {
+      return data.keys().hasAll([
+          'clientReportId', 'repId', 'repName', 'repEmail', 'governorate', 'area',
+          'clientName', 'clientType', 'clientPhone', 'visitPurpose', 'products',
+          'stockAvailability', 'orderValueSyp', 'notes', 'hasGps', 'gpsLat',
+          'gpsLng', 'gpsAccuracy', 'photoCount', 'visitedAtIso', 'reviewStatus',
+          'supervisorNotes', 'reviewedBy', 'reviewedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'clientReportId', 'repId', 'repName', 'repEmail', 'governorate', 'area',
+          'clientName', 'clientType', 'clientPhone', 'visitPurpose', 'products',
+          'stockAvailability', 'orderValueSyp', 'notes', 'hasGps', 'gpsLat',
+          'gpsLng', 'gpsAccuracy', 'photoCount', 'visitedAtIso', 'reviewStatus',
+          'supervisorNotes', 'reviewedBy', 'reviewedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.clientReportId)
+        && isValidId(data.repId)
+        && data.repName is string && data.repName.size() >= 2 && data.repName.size() <= 100
+        && data.repEmail is string && data.repEmail.size() >= 3 && data.repEmail.size() <= 254
+        && data.governorate is string && data.governorate.size() >= 2 && data.governorate.size() <= 40
+        && data.area is string && data.area.size() <= 100
+        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 120
+        && data.clientType in ['vet_pharmacy', 'poultry_farm', 'livestock_farm', 'vet_clinic', 'distributor']
+        && data.clientPhone is string && data.clientPhone.size() <= 30
+        && data.visitPurpose in ['promotion', 'order', 'inventory_check', 'collection', 'technical_support']
+        && data.products is list && data.products.size() <= 15
+        && (data.products.size() == 0 || (data.products[0] is string && data.products[0].size() <= 80))
+        && data.stockAvailability in ['full', 'partial', 'out_of_stock']
+        && data.orderValueSyp is number && data.orderValueSyp >= 0 && data.orderValueSyp <= 1000000000
+        && data.notes is string && data.notes.size() <= 1500
+        && data.hasGps is bool
+        && data.gpsLat is number && data.gpsLat >= -90 && data.gpsLat <= 90
+        && data.gpsLng is number && data.gpsLng >= -180 && data.gpsLng <= 180
+        && data.gpsAccuracy is number && data.gpsAccuracy >= 0 && data.gpsAccuracy <= 100000
+        && data.photoCount is int && data.photoCount >= 0 && data.photoCount <= 3
+        && data.visitedAtIso is string && data.visitedAtIso.size() >= 10 && data.visitedAtIso.size() <= 40
+        && data.reviewStatus in ['pending', 'approved', 'follow_up']
+        && data.supervisorNotes is string && data.supervisorNotes.size() <= 1000
+        && data.reviewedBy is string && data.reviewedBy.size() <= 128
+        && data.reviewedAtIso is string && data.reviewedAtIso.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVisitPhoto(data, reportId) {
+      return data.keys().hasAll(['reportId', 'repId', 'dataUrl', 'caption', 'createdAt'])
+        && data.keys().hasOnly(['reportId', 'repId', 'dataUrl', 'caption', 'createdAt'])
+        && isValidId(data.reportId) && data.reportId == reportId
+        && isValidId(data.repId)
+        && data.dataUrl is string && data.dataUrl.size() >= 20 && data.dataUrl.size() <= 350000
+        && data.caption is string && data.caption.size() <= 200
+        && data.createdAt is timestamp;
+    }
+
+    // --- Connection Validation Doc ---
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // --- Users Collection (PII Isolated) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isSupervisor());
+      allow list: if isSupervisor();
+
+      allow create: if isValidId(userId)
+        && isSignedIn()
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().isActive == true
+        && (
+          incoming().role == 'rep' ||
+          (isBootstrappedAdmin() && incoming().role == 'supervisor')
+        );
+
+      allow update: if isValidId(userId)
+        && isSignedIn()
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'governorate', 'territory', 'updatedAt'])) ||
+          (isSupervisor() && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'governorate', 'territory', 'role', 'isActive', 'updatedAt']))
+        );
+
+      allow delete: if false;
+    }
+
+    // --- Supervisors Registry Collection ---
+    match /supervisors/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isSupervisor());
+      allow list: if isSupervisor();
+      allow create: if isValidId(userId)
+        && isSupervisor()
+        && isValidSupervisorDoc(incoming(), userId)
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isSupervisor() && userId != request.auth.uid;
+    }
+
+    // --- Visit Reports Collection ---
+    match /visit_reports/{reportId} {
+      allow get: if isValidId(reportId) && (
+        isSupervisor() || (isSignedIn() && existing().repId == request.auth.uid)
+      );
+
+      allow list: if isSupervisor() || (isSignedIn() && resource.data.repId == request.auth.uid);
+
+      allow create: if isValidId(reportId)
+        && isSignedIn()
+        && isValidVisitReport(incoming())
+        && incoming().clientReportId == reportId
+        && incoming().repId == request.auth.uid
+        && incoming().reviewStatus == 'pending'
+        && incoming().supervisorNotes == ''
+        && incoming().reviewedBy == ''
+        && incoming().reviewedAtIso == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(reportId)
+        && isSignedIn()
+        && isValidVisitReport(incoming())
+        && incoming().clientReportId == existing().clientReportId
+        && incoming().repId == existing().repId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isSupervisor() && incoming().diff(existing()).affectedKeys().hasOnly(['reviewStatus', 'supervisorNotes', 'reviewedBy', 'reviewedAtIso', 'updatedAt'])) ||
+          (
+            existing().repId == request.auth.uid
+            && existing().reviewStatus != 'approved'
+            && incoming().reviewStatus == existing().reviewStatus
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'governorate', 'area', 'clientName', 'clientType', 'clientPhone',
+              'visitPurpose', 'products', 'stockAvailability', 'orderValueSyp',
+              'notes', 'hasGps', 'gpsLat', 'gpsLng', 'gpsAccuracy', 'photoCount', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(reportId) && (
+        isSupervisor() || (isSignedIn() && existing().repId == request.auth.uid && existing().reviewStatus == 'pending')
+      );
+
+      // --- Visit Photos Subcollection (Master Gate) ---
+      match /photos/{photoId} {
+        allow get: if isValidId(reportId) && isValidId(photoId) && (
+          isSupervisor() || (
+            isSignedIn()
+            && get(/databases/$(database)/documents/visit_reports/$(reportId)).data.repId == request.auth.uid
+          )
+        );
+
+        allow list: if isSupervisor() || (
+          isSignedIn() && resource.data.repId == request.auth.uid
+        );
+
+        allow create: if isValidId(reportId) && isValidId(photoId)
+          && isSignedIn()
+          && isValidVisitPhoto(incoming(), reportId)
+          && incoming().repId == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/visit_reports/$(reportId))
+          && get(/databases/$(database)/documents/visit_reports/$(reportId)).data.repId == request.auth.uid;
+
+        allow update: if false;
+
+        allow delete: if isValidId(reportId) && isValidId(photoId) && (
+          isSupervisor() || (
+            isSignedIn()
+            && get(/databases/$(database)/documents/visit_reports/$(reportId)).data.repId == request.auth.uid
+            && get(/databases/$(database)/documents/visit_reports/$(reportId)).data.reviewStatus == 'pending'
+          )
+        );
+      }
+    }
+  }
+}

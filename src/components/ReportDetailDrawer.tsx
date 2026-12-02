@@ -1,0 +1,358 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  Loader2,
+  MapPin,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  deleteSyncedReport,
+  fetchReportPhotos,
+  updateReportReview,
+} from '../lib/syncService';
+import {
+  CLIENT_TYPE_LABELS,
+  REVIEW_STATUS_LABELS,
+  STOCK_AVAILABILITY_LABELS,
+  VISIT_PURPOSE_LABELS,
+  type ReviewStatus,
+  type VisitReport,
+} from '../types/field';
+
+interface ReportPhotoDoc {
+  id: string;
+  dataUrl: string;
+  caption: string;
+}
+
+interface ReportDetailDrawerProps {
+  report: VisitReport | null;
+  onClose: () => void;
+  onUpdated: () => void;
+}
+
+export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
+  report,
+  onClose,
+  onUpdated,
+}) => {
+  const [photos, setPhotos] = useState<ReportPhotoDoc[]>([]);
+  const [loadingPhotos, setLoadingPhotos] = useState(false);
+  const [reviewStatus, setReviewStatus] = useState<ReviewStatus>('pending');
+  const [supervisorNotes, setSupervisorNotes] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    if (!report) return;
+    setReviewStatus(report.reviewStatus);
+    setSupervisorNotes(report.supervisorNotes || '');
+    setConfirmDelete(false);
+
+    if (report.photoCount <= 0) {
+      setPhotos([]);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingPhotos(true);
+    fetchReportPhotos(report.id)
+      .then((list) => {
+        if (!cancelled) setPhotos(list);
+      })
+      .catch(() => {
+        if (!cancelled) setPhotos([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPhotos(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [report]);
+
+  if (!report) return null;
+
+  const handleSaveReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await updateReportReview(report.id, reviewStatus, supervisorNotes);
+      onUpdated();
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    setSaving(true);
+    try {
+      await deleteSyncedReport(report.id);
+      onUpdated();
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-slate-950/40 backdrop-blur-xs"
+      onClick={onClose}
+    >
+      <aside
+        className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-6 py-4">
+          <div className="min-w-0">
+            <h2 className="truncate font-display text-lg font-bold text-slate-900">
+              {report.clientName}
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              <span>{report.repName}</span>
+              <span className="mx-1.5" aria-hidden="true">·</span>
+              <span>{report.governorate}</span>
+              <span className="mx-1.5" aria-hidden="true">·</span>
+              <span className="tabular-nums">
+                {new Date(report.visitedAtIso).toLocaleString('ar-SY')}
+              </span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
+            aria-label="إغلاق"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="flex-1 space-y-6 overflow-y-auto p-6">
+          <div className="grid grid-cols-1 gap-4 border-b border-slate-200 pb-6 sm:grid-cols-2">
+            <div>
+              <p className="text-xs text-slate-500">نوع العميل</p>
+              <p className="mt-1 text-sm font-semibold text-slate-900">
+                {CLIENT_TYPE_LABELS[report.clientType]}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-500">هاتف العميل</p>
+              <p className="mt-1 font-mono-tabular text-sm font-medium text-slate-900" dir="ltr">
+                {report.clientPhone || '—'}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-500">هدف الزيارة</p>
+              <p className="mt-1 text-sm font-semibold text-slate-900">
+                {VISIT_PURPOSE_LABELS[report.visitPurpose]}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-500">توفر أصناف الشركة</p>
+              <p className="mt-1 text-sm font-semibold text-slate-900">
+                {STOCK_AVAILABILITY_LABELS[report.stockAvailability]}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-500">المنطقة / القرية</p>
+              <p className="mt-1 text-sm font-medium text-slate-900">{report.area || '—'}</p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-500">قيمة الطلبية / التحصيل</p>
+              <p className="mt-1 font-mono-tabular text-sm font-bold text-teal-800">
+                {report.orderValueSyp > 0
+                  ? `${report.orderValueSyp.toLocaleString('ar-SY')} ل.س`
+                  : 'غير محدد'}
+              </p>
+            </div>
+          </div>
+
+          <div className="border-b border-slate-200 pb-6">
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              الأصناف البيطرية المطروحة / المطلوبة
+            </h3>
+            {report.products.length === 0 ? (
+              <p className="mt-2 text-xs text-slate-500">لم يتم تحديد أصناف معينة.</p>
+            ) : (
+              <ul className="mt-2.5 space-y-1.5 text-sm text-slate-700">
+                {report.products.map((prod) => (
+                  <li key={prod} className="flex items-start gap-2">
+                    <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-teal-700 shrink-0" />
+                    <span>{prod}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="border-b border-slate-200 pb-6">
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              الموقع الجغرافي (GPS)
+            </h3>
+            {report.hasGps ? (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+                <div className="flex items-center gap-2 text-xs text-slate-800">
+                  <MapPin className="h-4 w-4 text-teal-700 shrink-0" />
+                  <span className="font-mono-tabular font-semibold" dir="ltr">
+                    {report.gpsLat.toFixed(6)}, {report.gpsLng.toFixed(6)}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums text-slate-500">
+                    دقة ±{Math.round(report.gpsAccuracy)} م
+                  </span>
+                </div>
+                <a
+                  href={`https://maps.google.com/?q=${report.gpsLat},${report.gpsLng}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-teal-700 hover:bg-slate-100"
+                >
+                  <span>فتح على الخريطة</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              </div>
+            ) : (
+              <p className="mt-2 text-xs text-slate-500">
+                لم يلتقط المندوب إحداثيات GPS لهذه الزيارة.
+              </p>
+            )}
+          </div>
+
+          <div className="border-b border-slate-200 pb-6">
+            <h3 className="font-display text-sm font-bold text-slate-900">ملاحظات المندوب</h3>
+            <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-slate-700">
+              {report.notes || 'لا توجد ملاحظات مسجلة.'}
+            </p>
+          </div>
+
+          <div className="border-b border-slate-200 pb-6">
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              الصور الميدانية ({report.photoCount})
+            </h3>
+            {loadingPhotos ? (
+              <div className="mt-3 flex items-center gap-2 text-xs text-slate-500">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>جاري تحميل الصور...</span>
+              </div>
+            ) : photos.length === 0 ? (
+              <p className="mt-2 text-xs text-slate-500">لا توجد صور مرفقة.</p>
+            ) : (
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {photos.map((p, i) => (
+                  <a
+                    key={p.id}
+                    href={p.dataUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="block overflow-hidden rounded-xl border border-slate-200 bg-slate-50"
+                  >
+                    <img
+                      src={p.dataUrl}
+                      alt={p.caption || `صورة ميدانية ${i + 1}`}
+                      referrerPolicy="no-referrer"
+                      className="h-48 w-full object-cover"
+                    />
+                  </a>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={handleSaveReview} className="space-y-4">
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              قرار وملاحظات المشرف
+            </h3>
+
+            <div className="grid grid-cols-3 gap-2">
+              {(['pending', 'approved', 'follow_up'] as ReviewStatus[]).map((statusKey) => {
+                const active = reviewStatus === statusKey;
+                return (
+                  <button
+                    key={statusKey}
+                    type="button"
+                    onClick={() => setReviewStatus(statusKey)}
+                    className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                      active
+                        ? statusKey === 'approved'
+                          ? 'border-emerald-700 bg-emerald-50 text-emerald-800'
+                          : statusKey === 'follow_up'
+                          ? 'border-red-700 bg-red-50 text-red-800'
+                          : 'border-amber-700 bg-amber-50 text-amber-800'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {statusKey === 'approved' && <CheckCircle2 className="h-3.5 w-3.5" />}
+                    {statusKey === 'pending' && <Clock className="h-3.5 w-3.5" />}
+                    {statusKey === 'follow_up' && <AlertCircle className="h-3.5 w-3.5" />}
+                    <span>{REVIEW_STATUS_LABELS[statusKey]}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                توجيهات أو ملاحظات المشرف للمندوب
+              </label>
+              <textarea
+                rows={3}
+                maxLength={1000}
+                value={supervisorNotes}
+                onChange={(e) => setSupervisorNotes(e.target.value)}
+                placeholder="مثال: تم اعتماد الطلبية وتوجيه المستودع للشحن..."
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+              <button
+                type="submit"
+                disabled={saving}
+                className="min-h-[44px] flex-1 rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-60"
+              >
+                {saving ? 'جاري الحفظ...' : 'حفظ المراجعة'}
+              </button>
+
+              {!confirmDelete ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-red-200 bg-white px-4 py-2.5 text-xs font-semibold text-red-600 hover:bg-red-50"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  <span>حذف التقرير</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleDelete}
+                    className="min-h-[44px] rounded-xl bg-red-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-red-700"
+                  >
+                    تأكيد الحذف
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="min-h-[44px] rounded-xl border border-slate-200 px-3 py-2.5 text-xs text-slate-600"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              )}
+            </div>
+          </form>
+        </div>
+      </aside>
+    </div>
+  );
+};

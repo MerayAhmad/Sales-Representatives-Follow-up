@@ -1,0 +1,196 @@
+import type { AppNotification, UserProfile } from '../types/field';
+
+// Session Bearer token held strictly in JS memory (never in localStorage or sessionStorage)
+let inMemoryToken: string | null = null;
+
+export function setAuthToken(token: string | null) {
+  inMemoryToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryToken;
+}
+
+export function normalizeServerUser(raw: Record<string, unknown>): UserProfile {
+  const id = String(raw.id || raw.uid || '');
+  const status = (raw.status as UserProfile['status']) || 'pending';
+  return {
+    id,
+    uid: id,
+    username: String(raw.username || ''),
+    fullName: String(raw.fullName || ''),
+    phone: String(raw.phone || ''),
+    email: String(raw.email || ''),
+    governorate: String(raw.governorate || 'دمشق'),
+    territory: String(raw.territory || ''),
+    role: (raw.role as UserProfile['role']) || 'rep',
+    status,
+    isActive: status === 'active',
+    supervisorId: raw.supervisorId ? String(raw.supervisorId) : null,
+    supervisorName: String(raw.supervisorName || ''),
+    unreadNotifications: Number(raw.unreadNotifications || 0),
+    reportCount: raw.reportCount !== undefined ? Number(raw.reportCount) : undefined,
+    createdAt: raw.createdAt ? String(raw.createdAt) : undefined,
+    updatedAt: raw.updatedAt ? String(raw.updatedAt) : undefined,
+  };
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  if (!headers.has('Content-Type') && options.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (inMemoryToken) {
+    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  }
+
+  const res = await fetch(url, { ...options, headers });
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    parsed = {};
+  }
+
+  if (!res.ok) {
+    throw new ApiError(
+      res.status,
+      typeof parsed.error === 'string' ? parsed.error : 'تعذر تنفيذ الطلب.'
+    );
+  }
+
+  return parsed as T;
+}
+
+export async function fetchBootstrapStatus(): Promise<{
+  adminExists: boolean;
+  envAdminConfigured: boolean;
+}> {
+  return apiFetch('/api/auth/bootstrap-status');
+}
+
+export async function bootstrapAdminAccount(payload: {
+  fullName: string;
+  username: string;
+  password: string;
+  phone?: string;
+  email?: string;
+}): Promise<{ token: string; user: UserProfile }> {
+  const data = await apiFetch<{ token: string; user: Record<string, unknown> }>(
+    '/api/auth/bootstrap-admin',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  setAuthToken(data.token);
+  return { token: data.token, user: normalizeServerUser(data.user) };
+}
+
+export async function registerUserAccount(payload: {
+  fullName: string;
+  username: string;
+  password: string;
+  governorate: string;
+  territory?: string;
+  phone?: string;
+  email?: string;
+  role: 'rep' | 'supervisor';
+}): Promise<{ token: string; user: UserProfile }> {
+  const data = await apiFetch<{ token: string; user: Record<string, unknown> }>(
+    '/api/auth/register',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  setAuthToken(data.token);
+  return { token: data.token, user: normalizeServerUser(data.user) };
+}
+
+export async function loginWithUsername(payload: {
+  username: string;
+  password: string;
+}): Promise<{ token: string; user: UserProfile }> {
+  const data = await apiFetch<{ token: string; user: Record<string, unknown> }>(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  setAuthToken(data.token);
+  return { token: data.token, user: normalizeServerUser(data.user) };
+}
+
+export async function fetchCurrentUser(): Promise<UserProfile> {
+  const data = await apiFetch<{ user: Record<string, unknown> }>('/api/auth/me');
+  return normalizeServerUser(data.user);
+}
+
+export async function fetchNotifications(): Promise<AppNotification[]> {
+  const data = await apiFetch<{ notifications: AppNotification[] }>('/api/notifications');
+  return data.notifications || [];
+}
+
+export async function markAllNotificationsRead(): Promise<void> {
+  await apiFetch('/api/notifications/read-all', { method: 'POST' });
+}
+
+export async function fetchAdminUsers(): Promise<UserProfile[]> {
+  const data = await apiFetch<{ users: Record<string, unknown>[] }>('/api/admin/users');
+  return (data.users || []).map(normalizeServerUser);
+}
+
+export async function updateAdminUser(
+  userId: string,
+  updates: {
+    status?: UserProfile['status'];
+    role?: 'rep' | 'supervisor';
+    supervisorId?: string | null;
+    governorate?: string;
+    territory?: string;
+    fullName?: string;
+    phone?: string;
+  }
+): Promise<UserProfile> {
+  const data = await apiFetch<{ user: Record<string, unknown> }>(
+    `/api/admin/users/${encodeURIComponent(userId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    }
+  );
+  return normalizeServerUser(data.user);
+}
+
+export async function fetchSupervisorTeam(): Promise<UserProfile[]> {
+  const data = await apiFetch<{ team: Record<string, unknown>[] }>('/api/supervisor/team');
+  return (data.team || []).map(normalizeServerUser);
+}
+
+export async function updateAdminProfile(payload: {
+  fullName: string;
+  username: string;
+  phone: string;
+  email: string;
+  governorate: string;
+  territory: string;
+  currentPassword?: string;
+  newPassword?: string;
+}): Promise<UserProfile> {
+  const data = await apiFetch<{ user: Record<string, unknown> }>('/api/admin/profile', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+  return normalizeServerUser(data.user);
+}

@@ -1,0 +1,276 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Field sales representative or supervisor account profile for veterinary medicine distribution in Syria.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email",
+          "maxLength": 254
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Full Arabic or Latin name of the representative or supervisor",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "phone": {
+          "type": "string",
+          "description": "Mobile phone number",
+          "maxLength": 30
+        },
+        "governorate": {
+          "type": "string",
+          "description": "Assigned Syrian governorate",
+          "maxLength": 40
+        },
+        "territory": {
+          "type": "string",
+          "description": "Specific city, district, or route code",
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["rep", "supervisor"],
+          "description": "Access control role"
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether the account is active"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "fullName", "phone", "governorate", "territory", "role", "isActive", "createdAt", "updatedAt"]
+    },
+    "VisitReport": {
+      "title": "VisitReport",
+      "description": "KoboToolbox-style veterinary field visit report collected by a field representative.",
+      "type": "object",
+      "properties": {
+        "clientReportId": {
+          "type": "string",
+          "description": "Deterministic offline client ID for idempotent sync",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "repId": {
+          "type": "string",
+          "description": "UID of the submitting field representative",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "repName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "repEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "governorate": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "area": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "clientType": {
+          "type": "string",
+          "enum": ["vet_pharmacy", "poultry_farm", "livestock_farm", "vet_clinic", "distributor"]
+        },
+        "clientPhone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "visitPurpose": {
+          "type": "string",
+          "enum": ["promotion", "order", "inventory_check", "collection", "technical_support"]
+        },
+        "products": {
+          "type": "array",
+          "description": "Selected veterinary product categories or SKUs"
+        },
+        "stockAvailability": {
+          "type": "string",
+          "enum": ["full", "partial", "out_of_stock"]
+        },
+        "orderValueSyp": {
+          "type": "number",
+          "description": "Estimated order or collection value in SYP"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "hasGps": {
+          "type": "boolean"
+        },
+        "gpsLat": {
+          "type": "number"
+        },
+        "gpsLng": {
+          "type": "number"
+        },
+        "gpsAccuracy": {
+          "type": "number"
+        },
+        "photoCount": {
+          "type": "number"
+        },
+        "visitedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "reviewStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "follow_up"]
+        },
+        "supervisorNotes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "reviewedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reviewedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "clientReportId",
+        "repId",
+        "repName",
+        "repEmail",
+        "governorate",
+        "area",
+        "clientName",
+        "clientType",
+        "clientPhone",
+        "visitPurpose",
+        "products",
+        "stockAvailability",
+        "orderValueSyp",
+        "notes",
+        "hasGps",
+        "gpsLat",
+        "gpsLng",
+        "gpsAccuracy",
+        "photoCount",
+        "visitedAtIso",
+        "reviewStatus",
+        "supervisorNotes",
+        "reviewedBy",
+        "reviewedAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VisitPhoto": {
+      "title": "VisitPhoto",
+      "description": "Compressed field photo attached to a visit report.",
+      "type": "object",
+      "properties": {
+        "reportId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "repId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dataUrl": {
+          "type": "string",
+          "maxLength": 350000
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["reportId", "repId", "dataUrl", "caption", "createdAt"]
+    },
+    "SupervisorRegistry": {
+      "title": "SupervisorRegistry",
+      "description": "Trusted marker document granting supervisor role for RBAC lookups.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "grantedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User accounts for field representatives and supervisors."
+    },
+    "/supervisors/{userId}": {
+      "schema": { "$ref": "#/entities/SupervisorRegistry" },
+      "description": "Trusted RBAC collection identifying promoted supervisors."
+    },
+    "/visit_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/VisitReport" },
+      "description": "Field visit reports synced from mobile reps."
+    },
+    "/visit_reports/{reportId}/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/VisitPhoto" },
+      "description": "Compressed field photos attached to a specific visit report."
+    }
+  }
+}

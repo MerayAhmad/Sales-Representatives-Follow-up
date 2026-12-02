@@ -1,0 +1,280 @@
+import { useEffect, useState } from 'react';
+import { CheckCircle2, LogOut, WifiOff } from 'lucide-react';
+import { AdminDashboard } from './components/AdminDashboard';
+import { AuthGate } from './components/AuthGate';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { NotificationsPanel } from './components/NotificationsPanel';
+import { PendingApprovalScreen } from './components/PendingApprovalScreen';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { RepFieldWorkspace } from './components/RepFieldWorkspace';
+import { SupervisorDashboard } from './components/SupervisorDashboard';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { fetchCurrentUser, getAuthToken, setAuthToken } from './lib/api';
+import {
+  cacheUserProfile,
+  clearCachedUserProfile,
+  getCachedUserProfile,
+} from './lib/offlineDb';
+import { ROLE_LABELS, type UserProfile } from './types/field';
+
+function AppShell() {
+  const isOnline = useOnlineStatus();
+  const [ready, setReady] = useState(false);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [approvalBanner, setApprovalBanner] = useState<string | null>(null);
+  const [adminViewMode, setAdminViewMode] = useState<'admin' | 'supervisor' | 'rep'>('admin');
+  const [supViewMode, setSupViewMode] = useState<'supervisor' | 'rep'>('supervisor');
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      // If opened completely offline on Android PWA, restore cached display profile for offline field entry
+      if (!navigator.onLine) {
+        const cached = await getCachedUserProfile();
+        if (cached && active) {
+          setProfile(cached);
+        }
+      }
+      if (active) setReady(true);
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Poll notifications / user status periodically while online
+  useEffect(() => {
+    if (!profile || !isOnline || !getAuthToken()) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const fresh = await fetchCurrentUser();
+        setProfile(fresh);
+        await cacheUserProfile(fresh);
+      } catch {
+        // Ignore transient poll failure
+      }
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [profile?.id, isOnline]);
+
+  const handleSignOut = async () => {
+    setAuthToken(null);
+    await clearCachedUserProfile();
+    setProfile(null);
+    setApprovalBanner(null);
+  };
+
+  if (!ready) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
+        <div className="text-center">
+          <div className="mx-auto h-9 w-9 animate-spin rounded-full border-2 border-teal-700 border-t-transparent" />
+          <p className="mt-3 text-sm font-medium text-slate-600">جاري تجهيز أكبيطرة الميداني...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!profile) {
+    return (
+      <AuthGate
+        isOnline={isOnline}
+        onAuthenticated={(user) => {
+          setProfile(user);
+          if (user.role === 'admin') setAdminViewMode('admin');
+          if (user.role === 'supervisor') setSupViewMode('supervisor');
+        }}
+      />
+    );
+  }
+
+  if (profile.status !== 'active') {
+    return (
+      <PendingApprovalScreen
+        user={profile}
+        isOnline={isOnline}
+        onApproved={async (updated) => {
+          setProfile(updated);
+          await cacheUserProfile(updated);
+          if (updated.status === 'active') {
+            setApprovalBanner(
+              updated.supervisorName
+                ? `تم قبول طلبك وتفعيل حسابك! تم ربطك بالمشرف: ${updated.supervisorName}.`
+                : 'تم قبول طلبك وتفعيل حسابك من قبل مدير النظام! يمكنك الآن استخدام التطبيق.'
+            );
+          }
+        }}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md">
+        <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-4 px-4 sm:px-6">
+          <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 sm:text-lg">
+            أكبيطرة الميداني
+          </span>
+
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <NotificationsPanel
+              unreadCount={profile.unreadNotifications}
+              isOnline={isOnline}
+              onClearedUnread={() =>
+                setProfile((prev) => (prev ? { ...prev, unreadNotifications: 0 } : prev))
+              }
+            />
+            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              title="تسجيل الخروج"
+            >
+              <LogOut className="h-4 w-4 text-slate-500" />
+              <span className="hidden sm:inline">خروج</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {!isOnline && (
+        <div className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900">
+          <span className="inline-flex items-center gap-1.5">
+            <WifiOff className="h-3.5 w-3.5 shrink-0" />
+            <span>وضع العمل دون إنترنت — تُحفظ التقارير محلياً وتُزامن تلقائياً عند توفر الشبكة</span>
+          </span>
+        </div>
+      )}
+
+      {approvalBanner && (
+        <div className="border-b border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-semibold text-emerald-900">
+          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3 px-2">
+            <span className="inline-flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" />
+              <span>{approvalBanner}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setApprovalBanner(null)}
+              className="text-emerald-700 hover:text-emerald-900"
+            >
+              إغلاق
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Role Context & Switch Bar */}
+      <div className="border-b border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
+          {profile.role === 'admin' ? (
+            <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setAdminViewMode('admin')}
+                className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  adminViewMode === 'admin'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                إدارة النظام والموافقات
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdminViewMode('supervisor')}
+                className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  adminViewMode === 'supervisor'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                لوحة التقارير
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdminViewMode('rep')}
+                className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  adminViewMode === 'rep'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                نموذج المندوب
+              </button>
+            </div>
+          ) : profile.role === 'supervisor' ? (
+            <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setSupViewMode('supervisor')}
+                className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  supViewMode === 'supervisor'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                لوحة مشرف المندوبين
+              </button>
+              <button
+                type="button"
+                onClick={() => setSupViewMode('rep')}
+                className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  supViewMode === 'rep'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                تسجيل زيارة ميدانية
+              </button>
+            </div>
+          ) : (
+            <span className="text-xs font-semibold text-teal-800">
+              {ROLE_LABELS[profile.role]}
+            </span>
+          )}
+
+          <p className="text-xs text-slate-500">
+            <span className="font-semibold text-slate-800">{profile.fullName}</span>
+            <span className="mx-1.5" aria-hidden="true">·</span>
+            <span>{ROLE_LABELS[profile.role]}</span>
+            <span className="mx-1.5" aria-hidden="true">·</span>
+            <span>{profile.governorate}</span>
+          </p>
+        </div>
+      </div>
+
+      {profile.role === 'admin' ? (
+        adminViewMode === 'admin' ? (
+          <AdminDashboard
+            user={profile}
+            isOnline={isOnline}
+            onProfileUpdated={(updated) => setProfile(updated)}
+          />
+        ) : adminViewMode === 'supervisor' ? (
+          <SupervisorDashboard user={profile} isOnline={isOnline} />
+        ) : (
+          <RepFieldWorkspace user={profile} isOnline={isOnline} />
+        )
+      ) : profile.role === 'supervisor' ? (
+        supViewMode === 'supervisor' ? (
+          <SupervisorDashboard user={profile} isOnline={isOnline} />
+        ) : (
+          <RepFieldWorkspace user={profile} isOnline={isOnline} />
+        )
+      ) : (
+        <RepFieldWorkspace user={profile} isOnline={isOnline} />
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AppShell />
+    </ErrorBoundary>
+  );
+}
