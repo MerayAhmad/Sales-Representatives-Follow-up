@@ -2,31 +2,41 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Field sales representative or supervisor account profile for veterinary medicine distribution in Syria.",
+      "description": "Account profile for System Admin, field sales supervisor, or field representative.",
       "type": "object",
       "properties": {
-        "uid": {
+        "id": {
           "type": "string",
-          "description": "Firebase Auth UID",
+          "description": "Unique user ID",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "email": {
+        "username": {
           "type": "string",
-          "format": "email",
-          "description": "Verified Google account email",
-          "maxLength": 254
+          "description": "Normalized unique login username",
+          "minLength": 3,
+          "maxLength": 40
+        },
+        "passwordHash": {
+          "type": "string",
+          "description": "Server-side scrypt password hash",
+          "maxLength": 300
         },
         "fullName": {
           "type": "string",
-          "description": "Full Arabic or Latin name of the representative or supervisor",
+          "description": "Full Arabic or Latin name",
           "minLength": 2,
           "maxLength": 100
         },
         "phone": {
           "type": "string",
-          "description": "Mobile phone number",
+          "description": "Optional mobile phone number",
           "maxLength": 30
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional email address",
+          "maxLength": 150
         },
         "governorate": {
           "type": "string",
@@ -35,17 +45,23 @@
         },
         "territory": {
           "type": "string",
-          "description": "Specific city, district, or route code",
+          "description": "Optional city, district, or route code",
           "maxLength": 100
         },
         "role": {
           "type": "string",
-          "enum": ["rep", "supervisor"],
+          "enum": ["admin", "supervisor", "rep"],
           "description": "Access control role"
         },
-        "isActive": {
-          "type": "boolean",
-          "description": "Whether the account is active"
+        "status": {
+          "type": "string",
+          "enum": ["pending", "active", "rejected", "suspended"],
+          "description": "Approval status controlled by System Admin"
+        },
+        "supervisorId": {
+          "type": "string",
+          "description": "Assigned supervisor user ID for field reps",
+          "maxLength": 128
         },
         "createdAt": {
           "type": "string",
@@ -56,22 +72,62 @@
           "format": "date-time"
         }
       },
-      "required": ["uid", "email", "fullName", "phone", "governorate", "territory", "role", "isActive", "createdAt", "updatedAt"]
+      "required": ["id", "username", "passwordHash", "fullName", "governorate", "role", "status", "createdAt", "updatedAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "In-app notification for approvals, assignments, and visit report reviews.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user_id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "type": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "is_read": {
+          "type": "number"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "user_id", "title", "body", "type", "is_read", "created_at"]
     },
     "VisitReport": {
       "title": "VisitReport",
       "description": "KoboToolbox-style veterinary field visit report collected by a field representative.",
       "type": "object",
       "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "clientReportId": {
           "type": "string",
-          "description": "Deterministic offline client ID for idempotent sync",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "repId": {
           "type": "string",
-          "description": "UID of the submitting field representative",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
@@ -80,9 +136,9 @@
           "minLength": 2,
           "maxLength": 100
         },
-        "repEmail": {
+        "supervisorId": {
           "type": "string",
-          "maxLength": 254
+          "maxLength": 128
         },
         "governorate": {
           "type": "string",
@@ -119,8 +175,7 @@
           "enum": ["full", "partial", "out_of_stock"]
         },
         "orderValueSyp": {
-          "type": "number",
-          "description": "Estimated order or collection value in SYP"
+          "type": "number"
         },
         "notes": {
           "type": "string",
@@ -171,30 +226,21 @@
         }
       },
       "required": [
+        "id",
         "clientReportId",
         "repId",
         "repName",
-        "repEmail",
         "governorate",
-        "area",
         "clientName",
         "clientType",
-        "clientPhone",
         "visitPurpose",
         "products",
         "stockAvailability",
         "orderValueSyp",
-        "notes",
         "hasGps",
-        "gpsLat",
-        "gpsLng",
-        "gpsAccuracy",
         "photoCount",
         "visitedAtIso",
         "reviewStatus",
-        "supervisorNotes",
-        "reviewedBy",
-        "reviewedAtIso",
         "createdAt",
         "updatedAt"
       ]
@@ -204,6 +250,11 @@
       "description": "Compressed field photo attached to a visit report.",
       "type": "object",
       "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "reportId": {
           "type": "string",
           "maxLength": 128,
@@ -216,7 +267,7 @@
         },
         "dataUrl": {
           "type": "string",
-          "maxLength": 350000
+          "maxLength": 380000
         },
         "caption": {
           "type": "string",
@@ -227,46 +278,21 @@
           "format": "date-time"
         }
       },
-      "required": ["reportId", "repId", "dataUrl", "caption", "createdAt"]
-    },
-    "SupervisorRegistry": {
-      "title": "SupervisorRegistry",
-      "description": "Trusted marker document granting supervisor role for RBAC lookups.",
-      "type": "object",
-      "properties": {
-        "uid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "email": {
-          "type": "string",
-          "maxLength": 254
-        },
-        "grantedBy": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["uid", "email", "grantedBy", "createdAt"]
+      "required": ["id", "reportId", "repId", "dataUrl", "caption", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User accounts for field representatives and supervisors."
+      "description": "User accounts managed via server-side RBAC for admins, supervisors, and field reps."
     },
-    "/supervisors/{userId}": {
-      "schema": { "$ref": "#/entities/SupervisorRegistry" },
-      "description": "Trusted RBAC collection identifying promoted supervisors."
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "In-app notifications for account approvals, assignments, and report reviews."
     },
     "/visit_reports/{reportId}": {
       "schema": { "$ref": "#/entities/VisitReport" },
-      "description": "Field visit reports synced from mobile reps."
+      "description": "Field visit reports synced from mobile reps and scoped to assigned supervisors."
     },
     "/visit_reports/{reportId}/photos/{photoId}": {
       "schema": { "$ref": "#/entities/VisitPhoto" },

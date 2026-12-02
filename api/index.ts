@@ -1,0 +1,1445 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'firebase-admin/app';
+import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+
+type UserRole = 'admin' | 'supervisor' | 'rep';
+type AccountStatus = 'pending' | 'active' | 'rejected' | 'suspended';
+
+interface UserDoc {
+  id: string;
+  username: string;
+  passwordHash: string;
+  fullName: string;
+  phone: string;
+  email: string;
+  governorate: string;
+  territory: string;
+  role: UserRole;
+  status: AccountStatus;
+  supervisorId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface NotificationDoc {
+  id: string;
+  user_id: string;
+  title: string;
+  body: string;
+  type: string;
+  is_read: number;
+  created_at: string;
+}
+
+interface VisitReportDoc {
+  id: string;
+  clientReportId: string;
+  repId: string;
+  repName: string;
+  supervisorId: string | null;
+  governorate: string;
+  area: string;
+  clientName: string;
+  clientType: string;
+  clientPhone: string;
+  visitPurpose: string;
+  products: string[];
+  stockAvailability: string;
+  orderValueSyp: number;
+  notes: string;
+  hasGps: boolean;
+  gpsLat: number;
+  gpsLng: number;
+  gpsAccuracy: number;
+  photoCount: number;
+  visitedAtIso: string;
+  reviewStatus: 'pending' | 'approved' | 'follow_up';
+  supervisorNotes: string;
+  reviewedBy: string;
+  reviewedAtIso: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AuthedRequest extends Request {
+  authUser?: UserDoc;
+}
+
+interface FirebaseAppletConfig {
+  projectId?: string;
+  firestoreDatabaseId?: string;
+}
+
+// Ephemeral in-memory fallback signing key if SESSION_SECRET is unset (never hardcoded)
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+function loadFirebaseAppletConfig(): FirebaseAppletConfig {
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(import.meta.dirname, '..', 'firebase-applet-config.json'),
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath)) {
+        return JSON.parse(fs.readFileSync(filePath, 'utf8')) as FirebaseAppletConfig;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return {};
+}
+
+let cachedDb: Firestore | null = null;
+let envSyncDone = false;
+let envSyncPromise: Promise<void> | null = null;
+
+function getDb(): Firestore {
+  if (cachedDb) return cachedDb;
+
+  const appletCfg = loadFirebaseAppletConfig();
+  const projectId = (process.env.FIREBASE_PROJECT_ID || appletCfg.projectId || '').trim();
+  const databaseId = (
+    process.env.FIREBASE_DATABASE_ID ||
+    appletCfg.firestoreDatabaseId ||
+    ''
+  ).trim();
+
+  if (
+    !projectId ||
+    projectId === 'remixed-project-id' ||
+    databaseId === 'remixed-firestore-database-id'
+  ) {
+    throw new Error('FIREBASE_CONFIG_MISSING');
+  }
+
+  const rawSa = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  const hasAdc = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.K_SERVICE || process.env.CLOUD_RUN_JOB);
+
+  if (process.env.VERCEL === '1' && !rawSa && !hasAdc) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_MISSING');
+  }
+
+  const appOptions: { projectId: string; credential?: ReturnType<typeof cert> } = { projectId };
+  if (rawSa) {
+    let parsed: ServiceAccount & { private_key?: string };
+    try {
+      parsed = JSON.parse(rawSa) as ServiceAccount & { private_key?: string };
+    } catch {
+      throw new Error('FIREBASE_SERVICE_ACCOUNT_INVALID');
+    }
+    if (typeof parsed.private_key === 'string') {
+      parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+    }
+    appOptions.credential = cert(parsed);
+  }
+
+  const firebaseApp = getApps().length ? getApp() : initializeApp(appOptions);
+  cachedDb =
+    databaseId && databaseId !== '(default)'
+      ? getFirestore(firebaseApp, databaseId)
+      : getFirestore(firebaseApp);
+
+  return cachedDb;
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, originalHex] = parts;
+  if (!salt || !originalHex) return false;
+  try {
+    const derivedBuf = crypto.scryptSync(password, salt, 64);
+    const originalBuf = Buffer.from(originalHex, 'hex');
+    if (derivedBuf.length !== originalBuf.length) return false;
+    return crypto.timingSafeEqual(derivedBuf, originalBuf);
+  } catch {
+    return false;
+  }
+}
+
+function signToken(userId: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub: userId,
+      iat: Date.now(),
+      exp: Date.now() + 1000 * 60 * 60 * 24 * 14, // 14 days
+    }),
+    'utf8'
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyToken(token: string): { sub: string } | null {
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const payload = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!payload || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed.sub !== 'string' || typeof parsed.exp !== 'number') {
+      return null;
+    }
+    if (Date.now() > parsed.exp) return null;
+    return { sub: parsed.sub };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeUsername(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toLowerCase();
+}
+
+function isValidUsername(username: string): boolean {
+  return /^[a-z0-9._\u0600-\u06ff-]{3,40}$/.test(username);
+}
+
+async function hydrateUser(
+  db: Firestore,
+  user: UserDoc,
+  supNameCache?: Map<string, string>,
+  unreadOverride?: number
+) {
+  let supervisorName = '';
+  if (user.supervisorId) {
+    if (supNameCache && supNameCache.has(user.supervisorId)) {
+      supervisorName = supNameCache.get(user.supervisorId) || '';
+    } else {
+      const supSnap = await db.collection('users').doc(user.supervisorId).get();
+      supervisorName = supSnap.exists ? String(supSnap.data()?.fullName || '') : '';
+      if (supNameCache) supNameCache.set(user.supervisorId, supervisorName);
+    }
+  }
+
+  let unreadNotifications = unreadOverride;
+  if (unreadNotifications === undefined) {
+    const ntfSnap = await db
+      .collection('notifications')
+      .where('user_id', '==', user.id)
+      .get();
+    unreadNotifications = ntfSnap.docs.filter((d) => Number(d.data()?.is_read || 0) === 0).length;
+  }
+
+  return {
+    id: user.id,
+    username: user.username,
+    fullName: user.fullName,
+    phone: user.phone,
+    email: user.email,
+    governorate: user.governorate,
+    territory: user.territory,
+    role: user.role,
+    status: user.status,
+    supervisorId: user.supervisorId || null,
+    supervisorName,
+    unreadNotifications,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+  };
+}
+
+async function addNotification(
+  db: Firestore,
+  userId: string,
+  title: string,
+  body: string,
+  type: string
+) {
+  const id = `ntf_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const docData: NotificationDoc = {
+    id,
+    user_id: userId,
+    title: title.slice(0, 140),
+    body: body.slice(0, 500),
+    type,
+    is_read: 0,
+    created_at: new Date().toISOString(),
+  };
+  await db.collection('notifications').doc(id).set(docData);
+}
+
+async function ensureEnvAdminSynced(db: Firestore): Promise<void> {
+  if (envSyncDone) return;
+  if (envSyncPromise) {
+    await envSyncPromise;
+    return;
+  }
+
+  envSyncPromise = (async () => {
+    const envPass = (process.env.ADMIN_PASSWORD || '').trim();
+    if (!envPass) {
+      envSyncDone = true;
+      return;
+    }
+
+    const envUser = normalizeUsername(process.env.ADMIN_USERNAME || 'admin');
+    const existingSnap = await db
+      .collection('users')
+      .where('username', '==', envUser)
+      .limit(1)
+      .get();
+
+    const now = new Date().toISOString();
+    const passwordHash = hashPassword(envPass);
+
+    if (existingSnap.empty) {
+      const id = `adm_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const adminDoc: UserDoc = {
+        id,
+        username: envUser,
+        passwordHash,
+        fullName: 'مدير النظام',
+        phone: '',
+        email: '',
+        governorate: 'دمشق',
+        territory: 'الإدارة العامة',
+        role: 'admin',
+        status: 'active',
+        supervisorId: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await db.collection('users').doc(id).set(adminDoc);
+    } else {
+      const existingDoc = existingSnap.docs[0];
+      const existingData = existingDoc.data() as UserDoc;
+      if (existingData.role === 'admin') {
+        await existingDoc.ref.update({
+          passwordHash,
+          status: 'active',
+          updatedAt: now,
+        });
+      }
+    }
+    envSyncDone = true;
+  })().finally(() => {
+    envSyncPromise = null;
+  });
+
+  await envSyncPromise;
+}
+
+function asyncHandler(
+  fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void>
+) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+const requireAuth = asyncHandler(async (req: AuthedRequest, res: Response, next: NextFunction) => {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.' });
+    return;
+  }
+  const token = authHeader.slice(7).trim();
+  const decoded = verifyToken(token);
+  if (!decoded) {
+    res.status(401).json({ error: 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول.' });
+    return;
+  }
+  const db = getDb();
+  const snap = await db.collection('users').doc(decoded.sub).get();
+  if (!snap.exists) {
+    res.status(401).json({ error: 'الحساب غير موجود.' });
+    return;
+  }
+  req.authUser = snap.data() as UserDoc;
+  next();
+});
+
+function requireActive(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser) {
+    res.status(401).json({ error: 'غير مصرح.' });
+    return;
+  }
+  if (req.authUser.status !== 'active') {
+    res.status(403).json({ error: 'حسابك غير مفعّل بعد. يرجى انتظار موافقة مدير النظام.' });
+    return;
+  }
+  next();
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser || req.authUser.role !== 'admin' || req.authUser.status !== 'active') {
+    res.status(403).json({ error: 'هذه الصلاحية مخصصة لمدير النظام فقط.' });
+    return;
+  }
+  next();
+}
+
+const app = express();
+app.use(express.json({ limit: '3mb' }));
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, storage: 'firestore' });
+});
+
+app.get(
+  '/api/auth/bootstrap-status',
+  asyncHandler(async (_req, res) => {
+    const db = getDb();
+    await ensureEnvAdminSynced(db);
+    const adminSnap = await db
+      .collection('users')
+      .where('role', '==', 'admin')
+      .limit(1)
+      .get();
+    const envAdminConfigured = Boolean((process.env.ADMIN_PASSWORD || '').trim());
+    res.json({
+      adminExists: !adminSnap.empty,
+      envAdminConfigured,
+    });
+  })
+);
+
+app.post(
+  '/api/auth/bootstrap-admin',
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    await ensureEnvAdminSynced(db);
+    const envAdminConfigured = Boolean((process.env.ADMIN_PASSWORD || '').trim());
+    if (envAdminConfigured) {
+      res.status(403).json({ error: 'تم إعداد حساب مدير النظام مسبقاً.' });
+      return;
+    }
+
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const username = normalizeUsername(req.body?.username);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim().slice(0, 30) : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 150) : '';
+
+    if (fullName.length < 2 || fullName.length > 100) {
+      res.status(400).json({ error: 'يرجى كتابة الاسم الكامل بشكل صحيح.' });
+      return;
+    }
+    if (!isValidUsername(username)) {
+      res.status(400).json({
+        error: 'اسم المستخدم يجب أن يكون ٣ إلى ٤٠ حرفاً بدون مسافات.',
+      });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'كلمة المرور يجب أن تكون ٦ أحرف على الأقل.' });
+      return;
+    }
+
+    const id = `adm_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = new Date().toISOString();
+    const newAdmin: UserDoc = {
+      id,
+      username,
+      passwordHash: hashPassword(password),
+      fullName,
+      phone,
+      email,
+      governorate: 'دمشق',
+      territory: 'الإدارة العامة',
+      role: 'admin',
+      status: 'active',
+      supervisorId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const outcome = await db.runTransaction(async (tx) => {
+      const existingAdmins = await tx.get(
+        db.collection('users').where('role', '==', 'admin').limit(1)
+      );
+      if (!existingAdmins.empty) {
+        return { errorStatus: 403, error: 'تم إعداد حساب مدير النظام مسبقاً.' };
+      }
+      const dupUsername = await tx.get(
+        db.collection('users').where('username', '==', username).limit(1)
+      );
+      if (!dupUsername.empty) {
+        return { errorStatus: 409, error: 'اسم المستخدم مستخدم مسبقاً.' };
+      }
+      tx.set(db.collection('users').doc(id), newAdmin);
+      return { ok: true };
+    });
+
+    if ('error' in outcome && outcome.error) {
+      res.status(outcome.errorStatus).json({ error: outcome.error });
+      return;
+    }
+
+    res.status(201).json({
+      token: signToken(id),
+      user: await hydrateUser(db, newAdmin, undefined, 0),
+    });
+  })
+);
+
+app.post(
+  '/api/auth/register',
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    await ensureEnvAdminSynced(db);
+
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const username = normalizeUsername(req.body?.username);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim().slice(0, 30) : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 150) : '';
+    const governorate =
+      typeof req.body?.governorate === 'string' && req.body.governorate.trim()
+        ? req.body.governorate.trim().slice(0, 40)
+        : 'دمشق';
+    const territory =
+      typeof req.body?.territory === 'string' ? req.body.territory.trim().slice(0, 100) : '';
+    const requestedRole: UserRole = req.body?.role === 'supervisor' ? 'supervisor' : 'rep';
+
+    if (fullName.length < 2 || fullName.length > 100) {
+      res.status(400).json({ error: 'يرجى إدخال الاسم الكامل (حرفان على الأقل).' });
+      return;
+    }
+    if (!isValidUsername(username)) {
+      res.status(400).json({
+        error: 'اسم المستخدم يجب أن يكون بين ٣ و٤٠ حرفاً (أحرف أو أرقام أو . _ - بدون مسافات).',
+      });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'كلمة المرور يجب أن تتكون من ٦ أحرف على الأقل.' });
+      return;
+    }
+
+    const id = `${requestedRole === 'supervisor' ? 'sup' : 'rep'}_${crypto
+      .randomUUID()
+      .replace(/-/g, '')
+      .slice(0, 14)}`;
+    const now = new Date().toISOString();
+
+    const newUser: UserDoc = {
+      id,
+      username,
+      passwordHash: hashPassword(password),
+      fullName,
+      phone,
+      email,
+      governorate,
+      territory,
+      role: requestedRole,
+      status: 'pending',
+      supervisorId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const created = await db.runTransaction(async (tx) => {
+      const dupSnap = await tx.get(
+        db.collection('users').where('username', '==', username).limit(1)
+      );
+      if (!dupSnap.empty) {
+        return false;
+      }
+      tx.set(db.collection('users').doc(id), newUser);
+      return true;
+    });
+
+    if (!created) {
+      res.status(409).json({ error: 'اسم المستخدم مسجّل مسبقاً، اختر اسماً آخر.' });
+      return;
+    }
+
+    // Notify active System Admin(s) of new registration request
+    const adminsSnap = await db.collection('users').where('role', '==', 'admin').get();
+    const roleLabel = requestedRole === 'supervisor' ? 'مشرف مندوبين' : 'مندوب ميداني';
+    for (const admDoc of adminsSnap.docs) {
+      const adm = admDoc.data() as UserDoc;
+      if (adm.status === 'active') {
+        await addNotification(
+          db,
+          adm.id,
+          `طلب انضمام جديد (${roleLabel})`,
+          `قدّم ${fullName} (@${username}) من محافظة ${governorate} طلباً لتفعيل حساب ${roleLabel}.`,
+          'registration_request'
+        );
+      }
+    }
+
+    res.status(201).json({
+      token: signToken(id),
+      user: await hydrateUser(db, newUser, undefined, 0),
+    });
+  })
+);
+
+app.post(
+  '/api/auth/login',
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    await ensureEnvAdminSynced(db);
+
+    const username = normalizeUsername(req.body?.username);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!username || !password) {
+      res.status(400).json({ error: 'يرجى إدخال اسم المستخدم وكلمة المرور.' });
+      return;
+    }
+
+    const snap = await db
+      .collection('users')
+      .where('username', '==', username)
+      .limit(1)
+      .get();
+    const user = snap.empty ? undefined : (snap.docs[0].data() as UserDoc);
+
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
+      return;
+    }
+
+    res.json({
+      token: signToken(user.id),
+      user: await hydrateUser(db, user),
+    });
+  })
+);
+
+app.get(
+  '/api/auth/me',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const db = getDb();
+    res.json({ user: await hydrateUser(db, req.authUser!) });
+  })
+);
+
+app.get(
+  '/api/notifications',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const db = getDb();
+    const snap = await db
+      .collection('notifications')
+      .where('user_id', '==', req.authUser!.id)
+      .get();
+    const rows = snap.docs
+      .map((d) => d.data() as NotificationDoc)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, 30);
+    res.json({ notifications: rows });
+  })
+);
+
+app.post(
+  '/api/notifications/read-all',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const db = getDb();
+    const snap = await db
+      .collection('notifications')
+      .where('user_id', '==', req.authUser!.id)
+      .get();
+    const batch = db.batch();
+    let hasWrites = false;
+    for (const d of snap.docs) {
+      if (Number(d.data()?.is_read || 0) === 0) {
+        batch.update(d.ref, { is_read: 1 });
+        hasWrites = true;
+      }
+    }
+    if (hasWrites) {
+      await batch.commit();
+    }
+    res.json({ ok: true });
+  })
+);
+
+// --- Admin Endpoints ---
+app.get(
+  '/api/admin/users',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const db = getDb();
+    const [usersSnap, reportsSnap] = await Promise.all([
+      db.collection('users').get(),
+      db.collection('visit_reports').get(),
+    ]);
+
+    const allUsers = usersSnap.docs.map((d) => d.data() as UserDoc);
+    const supNameMap = new Map<string, string>();
+    for (const u of allUsers) {
+      supNameMap.set(u.id, u.fullName);
+    }
+
+    const reportCounts = new Map<string, number>();
+    for (const rDoc of reportsSnap.docs) {
+      const repId = String(rDoc.data()?.repId || '');
+      if (repId) {
+        reportCounts.set(repId, (reportCounts.get(repId) || 0) + 1);
+      }
+    }
+
+    const statusOrder: Record<AccountStatus, number> = {
+      pending: 0,
+      active: 1,
+      suspended: 2,
+      rejected: 3,
+    };
+
+    allUsers.sort((a, b) => {
+      const diff = (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9);
+      if (diff !== 0) return diff;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+
+    const users = allUsers.map((u) => ({
+      id: u.id,
+      username: u.username,
+      fullName: u.fullName,
+      phone: u.phone,
+      email: u.email,
+      governorate: u.governorate,
+      territory: u.territory,
+      role: u.role,
+      status: u.status,
+      supervisorId: u.supervisorId || null,
+      supervisorName: u.supervisorId ? supNameMap.get(u.supervisorId) || '' : '',
+      unreadNotifications: 0,
+      reportCount: reportCounts.get(u.id) || 0,
+      createdAt: u.createdAt,
+      updatedAt: u.updatedAt,
+    }));
+
+    res.json({ users });
+  })
+);
+
+app.patch(
+  '/api/admin/profile',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const db = getDb();
+    const me = req.authUser!;
+    const fullName =
+      typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : me.fullName;
+    const username =
+      req.body?.username !== undefined ? normalizeUsername(req.body.username) : me.username;
+    const phone =
+      typeof req.body?.phone === 'string' ? req.body.phone.trim().slice(0, 30) : me.phone;
+    const email =
+      typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 150) : me.email;
+    const governorate =
+      typeof req.body?.governorate === 'string' && req.body.governorate.trim()
+        ? req.body.governorate.trim().slice(0, 40)
+        : me.governorate;
+    const territory =
+      typeof req.body?.territory === 'string'
+        ? req.body.territory.trim().slice(0, 100)
+        : me.territory;
+
+    if (fullName.length < 2 || fullName.length > 100) {
+      res.status(400).json({ error: 'يرجى إدخال الاسم الكامل (حرفان على الأقل).' });
+      return;
+    }
+    if (!isValidUsername(username)) {
+      res.status(400).json({
+        error: 'اسم المستخدم يجب أن يكون بين ٣ و٤٠ حرفاً بدون مسافات.',
+      });
+      return;
+    }
+
+    if (username !== me.username) {
+      const dupSnap = await db.collection('users').where('username', '==', username).get();
+      const dupOther = dupSnap.docs.find((d) => d.id !== me.id);
+      if (dupOther) {
+        res.status(409).json({ error: 'اسم المستخدم مستخدم من قبل حساب آخر.' });
+        return;
+      }
+    }
+
+    let nextPasswordHash = me.passwordHash;
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+
+    if (newPassword) {
+      if (newPassword.length < 6 || newPassword.length > 128) {
+        res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون ٦ أحرف على الأقل.' });
+        return;
+      }
+      if (!currentPassword || !verifyPassword(currentPassword, me.passwordHash)) {
+        res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة.' });
+        return;
+      }
+      nextPasswordHash = hashPassword(newPassword);
+    }
+
+    const now = new Date().toISOString();
+    const updatedFields = {
+      fullName,
+      username,
+      passwordHash: nextPasswordHash,
+      phone,
+      email,
+      governorate,
+      territory,
+      updatedAt: now,
+    };
+
+    await db.collection('users').doc(me.id).update(updatedFields);
+    const updatedUser: UserDoc = { ...me, ...updatedFields };
+    res.json({ user: await hydrateUser(db, updatedUser) });
+  })
+);
+
+app.patch(
+  '/api/admin/users/:id',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const db = getDb();
+    const targetId = String(req.params.id || '').trim();
+    const targetRef = db.collection('users').doc(targetId);
+    const targetSnap = await targetRef.get();
+    if (!targetSnap.exists) {
+      res.status(404).json({ error: 'الحساب المطلوب غير موجود.' });
+      return;
+    }
+    const target = targetSnap.data() as UserDoc;
+
+    const nextStatus: AccountStatus = ['pending', 'active', 'rejected', 'suspended'].includes(
+      req.body?.status
+    )
+      ? req.body.status
+      : target.status;
+
+    const nextRole: UserRole =
+      target.role === 'admin'
+        ? 'admin'
+        : req.body?.role === 'supervisor' || req.body?.role === 'rep'
+        ? req.body.role
+        : target.role;
+
+    const nextGov =
+      typeof req.body?.governorate === 'string' && req.body.governorate.trim()
+        ? req.body.governorate.trim().slice(0, 40)
+        : target.governorate;
+    const nextTerritory =
+      typeof req.body?.territory === 'string'
+        ? req.body.territory.trim().slice(0, 100)
+        : target.territory;
+    const nextFullName =
+      typeof req.body?.fullName === 'string' && req.body.fullName.trim().length >= 2
+        ? req.body.fullName.trim().slice(0, 100)
+        : target.fullName;
+    const nextPhone =
+      typeof req.body?.phone === 'string' ? req.body.phone.trim().slice(0, 30) : target.phone;
+
+    let nextSupervisorId: string | null = target.supervisorId || null;
+    let assignedSupName = '';
+    if (nextRole !== 'rep') {
+      nextSupervisorId = null;
+    } else if (req.body?.supervisorId !== undefined) {
+      const rawSup = req.body.supervisorId;
+      if (!rawSup) {
+        nextSupervisorId = null;
+      } else {
+        const supSnap = await db.collection('users').doc(String(rawSup)).get();
+        const supData = supSnap.exists ? (supSnap.data() as UserDoc) : undefined;
+        if (!supData || supData.role !== 'supervisor') {
+          res.status(400).json({ error: 'المشرف المحدد غير صالح.' });
+          return;
+        }
+        nextSupervisorId = supData.id;
+        assignedSupName = supData.fullName;
+      }
+    }
+
+    const now = new Date().toISOString();
+    const updates = {
+      fullName: nextFullName,
+      phone: nextPhone,
+      governorate: nextGov,
+      territory: nextTerritory,
+      role: nextRole,
+      status: nextStatus,
+      supervisorId: nextSupervisorId,
+      updatedAt: now,
+    };
+
+    await targetRef.update(updates);
+
+    // If rep was linked to a supervisor, route unassigned/previous reports from this rep
+    if (nextRole === 'rep' && nextSupervisorId && nextSupervisorId !== target.supervisorId) {
+      const repReportsSnap = await db
+        .collection('visit_reports')
+        .where('repId', '==', target.id)
+        .get();
+      const batch = db.batch();
+      let hasReportUpdates = false;
+      for (const rDoc of repReportsSnap.docs) {
+        const curSup = rDoc.data()?.supervisorId || '';
+        if (!curSup || curSup === (target.supervisorId || '')) {
+          batch.update(rDoc.ref, { supervisorId: nextSupervisorId, updatedAt: now });
+          hasReportUpdates = true;
+        }
+      }
+      if (hasReportUpdates) {
+        await batch.commit();
+      }
+    }
+
+    if (nextSupervisorId && !assignedSupName) {
+      const supSnap = await db.collection('users').doc(nextSupervisorId).get();
+      assignedSupName = supSnap.exists ? String(supSnap.data()?.fullName || '') : '';
+    }
+
+    if (target.status !== 'active' && nextStatus === 'active') {
+      const extra = assignedSupName ? ` وتم ربطك بالمشرف: ${assignedSupName}.` : '';
+      await addNotification(
+        db,
+        target.id,
+        'تم تفعيل حسابك بنجاح',
+        `وافق مدير النظام على تفعيل حسابك في أكبيطرة الميداني${extra} يمكنك الآن استخدام التطبيق بالكامل.`,
+        'account_approved'
+      );
+    } else if (target.status !== 'rejected' && nextStatus === 'rejected') {
+      await addNotification(
+        db,
+        target.id,
+        'تعذر قبول طلب التفعيل',
+        'لم يتم قبول طلب إنشاء الحساب حالياً من قبل مدير النظام. يرجى مراجعة الإدارة.',
+        'account_rejected'
+      );
+    } else if (
+      nextRole === 'rep' &&
+      nextSupervisorId &&
+      nextSupervisorId !== target.supervisorId &&
+      assignedSupName
+    ) {
+      await addNotification(
+        db,
+        target.id,
+        'تم تعيين المشرف المسؤول',
+        `تم ربط حسابك بالمشرف: ${assignedSupName}. ستصل جميع تقارير زياراتك إليه مباشرة.`,
+        'supervisor_assigned'
+      );
+    }
+
+    const updatedUser: UserDoc = { ...target, ...updates };
+    res.json({ user: await hydrateUser(db, updatedUser) });
+  })
+);
+
+// --- Supervisor Team Endpoint ---
+app.get(
+  '/api/supervisor/team',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    if (me.role !== 'supervisor' && me.role !== 'admin') {
+      res.status(403).json({ error: 'غير مصرح بعرض بيانات الفريق.' });
+      return;
+    }
+
+    const db = getDb();
+    let teamRows: UserDoc[];
+    const supNameMap = new Map<string, string>();
+
+    if (me.role === 'admin') {
+      const snap = await db.collection('users').get();
+      const allUsers = snap.docs.map((d) => d.data() as UserDoc);
+      for (const u of allUsers) supNameMap.set(u.id, u.fullName);
+      teamRows = allUsers.filter((u) => u.role === 'rep' || u.role === 'supervisor');
+    } else {
+      supNameMap.set(me.id, me.fullName);
+      const snap = await db.collection('users').where('supervisorId', '==', me.id).get();
+      teamRows = snap.docs
+        .map((d) => d.data() as UserDoc)
+        .filter((u) => u.role === 'rep');
+    }
+
+    teamRows.sort((a, b) => a.fullName.localeCompare(b.fullName, 'ar'));
+    const team = teamRows.map((u) => ({
+      id: u.id,
+      username: u.username,
+      fullName: u.fullName,
+      phone: u.phone,
+      email: u.email,
+      governorate: u.governorate,
+      territory: u.territory,
+      role: u.role,
+      status: u.status,
+      supervisorId: u.supervisorId || null,
+      supervisorName: u.supervisorId ? supNameMap.get(u.supervisorId) || '' : '',
+      unreadNotifications: 0,
+      createdAt: u.createdAt,
+      updatedAt: u.updatedAt,
+    }));
+
+    res.json({ team });
+  })
+);
+
+// --- Visit Reports Endpoints ---
+function mapReportDoc(r: VisitReportDoc, supNameMap: Map<string, string>) {
+  return {
+    id: r.id,
+    clientReportId: r.clientReportId || r.id,
+    repId: r.repId,
+    repName: r.repName,
+    supervisorId: r.supervisorId || null,
+    supervisorName: r.supervisorId ? supNameMap.get(r.supervisorId) || '' : '',
+    governorate: r.governorate,
+    area: r.area || '',
+    clientName: r.clientName,
+    clientType: r.clientType,
+    clientPhone: r.clientPhone || '',
+    visitPurpose: r.visitPurpose,
+    products: Array.isArray(r.products) ? r.products : [],
+    stockAvailability: r.stockAvailability,
+    orderValueSyp: Number(r.orderValueSyp) || 0,
+    notes: r.notes || '',
+    hasGps: Boolean(r.hasGps),
+    gpsLat: Number(r.gpsLat) || 0,
+    gpsLng: Number(r.gpsLng) || 0,
+    gpsAccuracy: Number(r.gpsAccuracy) || 0,
+    photoCount: Number(r.photoCount) || 0,
+    visitedAtIso: r.visitedAtIso,
+    reviewStatus: r.reviewStatus || 'pending',
+    supervisorNotes: r.supervisorNotes || '',
+    reviewedBy: r.reviewedBy || '',
+    reviewedAtIso: r.reviewedAtIso || '',
+  };
+}
+
+app.get(
+  '/api/reports',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const scope = req.query.scope === 'mine' ? 'mine' : 'role';
+    const db = getDb();
+
+    const [supSnap, reportsSnap] = await Promise.all([
+      db.collection('users').where('role', '==', 'supervisor').get(),
+      me.role === 'admin' && scope !== 'mine'
+        ? db.collection('visit_reports').get()
+        : me.role === 'supervisor' && scope !== 'mine'
+        ? db.collection('visit_reports').where('supervisorId', '==', me.id).get()
+        : db.collection('visit_reports').where('repId', '==', me.id).get(),
+    ]);
+
+    const supNameMap = new Map<string, string>();
+    for (const sDoc of supSnap.docs) {
+      const sData = sDoc.data() as UserDoc;
+      supNameMap.set(sData.id, sData.fullName);
+    }
+    if (me.role === 'supervisor') {
+      supNameMap.set(me.id, me.fullName);
+    }
+
+    const reports = reportsSnap.docs
+      .map((d) => mapReportDoc(d.data() as VisitReportDoc, supNameMap))
+      .sort((a, b) => b.visitedAtIso.localeCompare(a.visitedAtIso));
+
+    res.json({ reports });
+  })
+);
+
+app.post(
+  '/api/reports/sync',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const db = getDb();
+    const body = req.body || {};
+
+    const clientReportId =
+      typeof body.clientReportId === 'string'
+        ? body.clientReportId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
+        : '';
+    const clientName =
+      typeof body.clientName === 'string' ? body.clientName.trim().slice(0, 120) : '';
+    const governorate =
+      typeof body.governorate === 'string' && body.governorate.trim()
+        ? body.governorate.trim().slice(0, 40)
+        : me.governorate;
+
+    if (!clientReportId || clientName.length < 2) {
+      res
+        .status(400)
+        .json({ error: 'بيانات التقرير غير مكتملة (معرّف التقرير واسم العميل مطلوبان).' });
+      return;
+    }
+
+    const validClientTypes = [
+      'vet_pharmacy',
+      'poultry_farm',
+      'livestock_farm',
+      'vet_clinic',
+      'distributor',
+    ];
+    const validPurposes = [
+      'promotion',
+      'order',
+      'inventory_check',
+      'collection',
+      'technical_support',
+    ];
+    const validStock = ['full', 'partial', 'out_of_stock'];
+
+    const clientType = validClientTypes.includes(body.clientType)
+      ? body.clientType
+      : 'vet_pharmacy';
+    const visitPurpose = validPurposes.includes(body.visitPurpose) ? body.visitPurpose : 'order';
+    const stockAvailability = validStock.includes(body.stockAvailability)
+      ? body.stockAvailability
+      : 'full';
+
+    const products = Array.isArray(body.products)
+      ? body.products
+          .filter((p: unknown) => typeof p === 'string')
+          .map((p: string) => p.trim().slice(0, 80))
+          .filter(Boolean)
+          .slice(0, 15)
+      : [];
+
+    const photosInput = Array.isArray(body.photos) ? body.photos.slice(0, 3) : [];
+    const validPhotos: { id: string; dataUrl: string; caption: string }[] = [];
+    for (const p of photosInput) {
+      if (
+        p &&
+        typeof p.id === 'string' &&
+        typeof p.dataUrl === 'string' &&
+        /^data:image\/(jpeg|jpg|png|webp);base64,/.test(p.dataUrl) &&
+        p.dataUrl.length <= 380000
+      ) {
+        validPhotos.push({
+          id: p.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || `ph_${Date.now()}`,
+          dataUrl: p.dataUrl,
+          caption: typeof p.caption === 'string' ? p.caption.trim().slice(0, 200) : '',
+        });
+      }
+    }
+
+    const orderValueSyp = Math.min(
+      1000000000,
+      Math.max(0, Math.round(Number(body.orderValueSyp) || 0))
+    );
+    const hasGps = Boolean(body.hasGps);
+    const gpsLat = hasGps ? Math.max(-90, Math.min(90, Number(body.gpsLat) || 0)) : 0;
+    const gpsLng = hasGps ? Math.max(-180, Math.min(180, Number(body.gpsLng) || 0)) : 0;
+    const gpsAccuracy = hasGps ? Math.max(0, Math.min(100000, Number(body.gpsAccuracy) || 0)) : 0;
+    const visitedAtIso =
+      typeof body.visitedAtIso === 'string' && body.visitedAtIso.length >= 10
+        ? body.visitedAtIso.slice(0, 40)
+        : new Date().toISOString();
+
+    const assignedSupervisorId = me.role === 'rep' ? me.supervisorId || null : me.id;
+    const now = new Date().toISOString();
+
+    const reportRef = db.collection('visit_reports').doc(clientReportId);
+    const existingSnap = await reportRef.get();
+
+    if (existingSnap.exists && existingSnap.data()?.repId !== me.id) {
+      res.status(403).json({ error: 'لا تملك صلاحية تعديل هذا التقرير.' });
+      return;
+    }
+
+    if (!existingSnap.exists) {
+      const reportDoc: VisitReportDoc = {
+        id: clientReportId,
+        clientReportId,
+        repId: me.id,
+        repName: me.fullName,
+        supervisorId: assignedSupervisorId,
+        governorate,
+        area: typeof body.area === 'string' ? body.area.trim().slice(0, 100) : '',
+        clientName,
+        clientType,
+        clientPhone: typeof body.clientPhone === 'string' ? body.clientPhone.trim().slice(0, 30) : '',
+        visitPurpose,
+        products,
+        stockAvailability,
+        orderValueSyp,
+        notes: typeof body.notes === 'string' ? body.notes.trim().slice(0, 1500) : '',
+        hasGps,
+        gpsLat,
+        gpsLng,
+        gpsAccuracy,
+        photoCount: validPhotos.length,
+        visitedAtIso,
+        reviewStatus: 'pending',
+        supervisorNotes: '',
+        reviewedBy: '',
+        reviewedAtIso: '',
+        createdAt: now,
+        updatedAt: now,
+      };
+      await reportRef.set(reportDoc);
+
+      if (assignedSupervisorId && assignedSupervisorId !== me.id) {
+        await addNotification(
+          db,
+          assignedSupervisorId,
+          'تقرير زيارة ميدانية جديد',
+          `أرسل المندوب ${me.fullName} تقرير زيارة: ${clientName} (${governorate}).`,
+          'new_report'
+        );
+      }
+    }
+
+    for (const photo of validPhotos) {
+      const photoRef = reportRef.collection('photos').doc(photo.id);
+      const photoSnap = await photoRef.get();
+      if (!photoSnap.exists) {
+        await photoRef.set({
+          id: photo.id,
+          reportId: clientReportId,
+          repId: me.id,
+          dataUrl: photo.dataUrl,
+          caption: photo.caption,
+          createdAt: now,
+        });
+      }
+    }
+
+    res.status(201).json({ ok: true, id: clientReportId });
+  })
+);
+
+app.get(
+  '/api/reports/:id/photos',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const reportId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const reportSnap = await db.collection('visit_reports').doc(reportId).get();
+    if (!reportSnap.exists) {
+      res.status(404).json({ error: 'التقرير غير موجود.' });
+      return;
+    }
+    const report = reportSnap.data() as VisitReportDoc;
+
+    const allowed =
+      me.role === 'admin' ||
+      report.repId === me.id ||
+      (me.role === 'supervisor' && report.supervisorId === me.id);
+
+    if (!allowed) {
+      res.status(403).json({ error: 'غير مصرح بمشاهدة صور هذا التقرير.' });
+      return;
+    }
+
+    const photosSnap = await db
+      .collection('visit_reports')
+      .doc(reportId)
+      .collection('photos')
+      .get();
+    const photos = photosSnap.docs.map((d) => ({
+      id: d.id,
+      dataUrl: String(d.data()?.dataUrl || ''),
+      caption: String(d.data()?.caption || ''),
+    }));
+
+    res.json({ photos });
+  })
+);
+
+app.patch(
+  '/api/reports/:id/review',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const reportId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const reportRef = db.collection('visit_reports').doc(reportId);
+    const reportSnap = await reportRef.get();
+    if (!reportSnap.exists) {
+      res.status(404).json({ error: 'التقرير غير موجود.' });
+      return;
+    }
+    const report = reportSnap.data() as VisitReportDoc;
+
+    const allowed =
+      me.role === 'admin' || (me.role === 'supervisor' && report.supervisorId === me.id);
+    if (!allowed) {
+      res.status(403).json({ error: 'يمكن للمشرف المسؤول أو مدير النظام فقط مراجعة هذا التقرير.' });
+      return;
+    }
+
+    const reviewStatus: 'pending' | 'approved' | 'follow_up' = [
+      'pending',
+      'approved',
+      'follow_up',
+    ].includes(req.body?.reviewStatus)
+      ? req.body.reviewStatus
+      : 'pending';
+    const supervisorNotes =
+      typeof req.body?.supervisorNotes === 'string'
+        ? req.body.supervisorNotes.trim().slice(0, 1000)
+        : '';
+    const now = new Date().toISOString();
+
+    await reportRef.update({
+      reviewStatus,
+      supervisorNotes,
+      reviewedBy: me.fullName,
+      reviewedAtIso: now,
+      updatedAt: now,
+    });
+
+    const statusAr =
+      reviewStatus === 'approved'
+        ? 'تم اعتماد التقرير'
+        : reviewStatus === 'follow_up'
+        ? 'تم تحديد التقرير للمتابعة'
+        : 'تم إرجاع التقرير لقيد المراجعة';
+    await addNotification(
+      db,
+      report.repId,
+      `${statusAr}: ${report.clientName}`,
+      supervisorNotes ? `ملاحظة ${me.fullName}: ${supervisorNotes}` : `تمت مراجعة التقرير بواسطة ${me.fullName}.`,
+      'report_reviewed'
+    );
+
+    res.json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/reports/:id',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const reportId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const reportRef = db.collection('visit_reports').doc(reportId);
+    const reportSnap = await reportRef.get();
+    if (!reportSnap.exists) {
+      res.status(404).json({ error: 'التقرير غير موجود.' });
+      return;
+    }
+    const report = reportSnap.data() as VisitReportDoc;
+
+    const allowed =
+      me.role === 'admin' ||
+      (me.role === 'supervisor' && report.supervisorId === me.id) ||
+      (report.repId === me.id && report.reviewStatus === 'pending');
+
+    if (!allowed) {
+      res.status(403).json({ error: 'لا تملك صلاحية حذف هذا التقرير.' });
+      return;
+    }
+
+    const photosSnap = await reportRef.collection('photos').get();
+    const batch = db.batch();
+    for (const pDoc of photosSnap.docs) {
+      batch.delete(pDoc.ref);
+    }
+    batch.delete(reportRef);
+    await batch.commit();
+
+    res.json({ ok: true });
+  })
+);
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'نقطة الاتصال المطلوبة غير موجودة.' });
+});
+
+app.use('/api', (err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  console.error('API request error:', req.method, req.originalUrl, err);
+  const message = err instanceof Error ? err.message : String(err);
+
+  if (message === 'FIREBASE_SERVICE_ACCOUNT_MISSING') {
+    res.status(500).json({
+      error: 'لم يتم إضافة مفتاح خدمة Firebase في متغيرات البيئة (FIREBASE_SERVICE_ACCOUNT_JSON).',
+    });
+    return;
+  }
+  if (message === 'FIREBASE_SERVICE_ACCOUNT_INVALID') {
+    res.status(500).json({
+      error: 'صيغة متغير FIREBASE_SERVICE_ACCOUNT_JSON غير صالحة (يجب أن يكون JSON صحيحاً).',
+    });
+    return;
+  }
+  if (message === 'FIREBASE_CONFIG_MISSING') {
+    res.status(500).json({
+      error: 'تعذر قراءة إعدادات مشروع Firebase (firebase-applet-config.json).',
+    });
+    return;
+  }
+  if (
+    message.includes('PERMISSION_DENIED') ||
+    message.includes('Could not load the default credentials') ||
+    (err as { code?: number })?.code === 7
+  ) {
+    res.status(500).json({
+      error:
+        'تعذر الوصول إلى قاعدة بيانات Firestore بسبب نقص صلاحيات الحساب (IAM roles/datastore.user) أو بيانات الاتصال.',
+    });
+    return;
+  }
+
+  const status =
+    typeof (err as { status?: number })?.status === 'number'
+      ? (err as { status: number }).status
+      : typeof (err as { statusCode?: number })?.statusCode === 'number'
+      ? (err as { statusCode: number }).statusCode
+      : 500;
+  if (status === 413) {
+    res.status(413).json({ error: 'حجم البيانات المرسلة كبير جداً.' });
+    return;
+  }
+  if (status === 400 && err instanceof SyntaxError) {
+    res.status(400).json({ error: 'صيغة البيانات المرسلة غير صالحة.' });
+    return;
+  }
+
+  res.status(status >= 400 && status < 600 ? status : 500).json({
+    error: 'حدث خطأ أثناء معالجة الطلب في الخادم، يرجى المحاولة مرة أخرى.',
+  });
+});
+
+export { app };
+export default app;
