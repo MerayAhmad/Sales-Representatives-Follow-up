@@ -6,27 +6,38 @@ import {
   ExternalLink,
   Loader2,
   MapPin,
+  Mic,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   deleteSyncedReport,
   fetchReportPhotos,
+  fetchReportVoiceNote,
   updateReportReview,
 } from '../lib/syncService';
 import {
   CLIENT_TYPE_LABELS,
+  CURRENCY_LABELS,
+  FINANCIAL_TYPE_LABELS,
   REVIEW_STATUS_LABELS,
-  STOCK_AVAILABILITY_LABELS,
-  VISIT_PURPOSE_LABELS,
+  VOICE_CATEGORY_LABELS,
   type ReviewStatus,
   type VisitReport,
+  type VoiceNoteCategory,
 } from '../types/field';
 
 interface ReportPhotoDoc {
   id: string;
   dataUrl: string;
   caption: string;
+}
+
+interface ReportVoiceDoc {
+  dataUrl: string;
+  mimeType: string;
+  durationSec: number;
+  category: VoiceNoteCategory;
 }
 
 interface ReportDetailDrawerProps {
@@ -42,6 +53,8 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
 }) => {
   const [photos, setPhotos] = useState<ReportPhotoDoc[]>([]);
   const [loadingPhotos, setLoadingPhotos] = useState(false);
+  const [voiceNote, setVoiceNote] = useState<ReportVoiceDoc | null>(null);
+  const [loadingVoice, setLoadingVoice] = useState(false);
   const [reviewStatus, setReviewStatus] = useState<ReviewStatus>('pending');
   const [supervisorNotes, setSupervisorNotes] = useState('');
   const [saving, setSaving] = useState(false);
@@ -53,23 +66,39 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
     setSupervisorNotes(report.supervisorNotes || '');
     setConfirmDelete(false);
 
-    if (report.photoCount <= 0) {
+    let cancelled = false;
+
+    if (report.photoCount > 0) {
+      setLoadingPhotos(true);
+      fetchReportPhotos(report.id)
+        .then((list) => {
+          if (!cancelled) setPhotos(list);
+        })
+        .catch(() => {
+          if (!cancelled) setPhotos([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingPhotos(false);
+        });
+    } else {
       setPhotos([]);
-      return;
     }
 
-    let cancelled = false;
-    setLoadingPhotos(true);
-    fetchReportPhotos(report.id)
-      .then((list) => {
-        if (!cancelled) setPhotos(list);
-      })
-      .catch(() => {
-        if (!cancelled) setPhotos([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingPhotos(false);
-      });
+    if (report.hasVoiceNote) {
+      setLoadingVoice(true);
+      fetchReportVoiceNote(report.id)
+        .then((v) => {
+          if (!cancelled) setVoiceNote(v);
+        })
+        .catch(() => {
+          if (!cancelled) setVoiceNote(null);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingVoice(false);
+        });
+    } else {
+      setVoiceNote(null);
+    }
 
     return () => {
       cancelled = true;
@@ -77,6 +106,9 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
   }, [report]);
 
   if (!report) return null;
+
+  const amount = report.invoiceAmount ?? report.orderValueSyp ?? 0;
+  const currency = report.invoiceCurrency || 'SYP';
 
   const handleSaveReview = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -140,7 +172,7 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
             <div>
               <p className="text-xs text-slate-500">نوع العميل</p>
               <p className="mt-1 text-sm font-semibold text-slate-900">
-                {CLIENT_TYPE_LABELS[report.clientType]}
+                {CLIENT_TYPE_LABELS[report.clientType] || report.clientType}
               </p>
             </div>
             <div>
@@ -150,47 +182,29 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">هدف الزيارة</p>
-              <p className="mt-1 text-sm font-semibold text-slate-900">
-                {VISIT_PURPOSE_LABELS[report.visitPurpose]}
-              </p>
+              <p className="text-xs text-slate-500">المحافظة</p>
+              <p className="mt-1 text-sm font-medium text-slate-900">{report.governorate}</p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">توفر أصناف الشركة</p>
-              <p className="mt-1 text-sm font-semibold text-slate-900">
-                {STOCK_AVAILABILITY_LABELS[report.stockAvailability]}
-              </p>
-            </div>
-            <div>
-              <p className="text-xs text-slate-500">المنطقة / القرية</p>
+              <p className="text-xs text-slate-500">المدينة / القرية / الحي</p>
               <p className="mt-1 text-sm font-medium text-slate-900">{report.area || '—'}</p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">قيمة الطلبية / التحصيل</p>
-              <p className="mt-1 font-mono-tabular text-sm font-bold text-teal-800">
-                {report.orderValueSyp > 0
-                  ? `${report.orderValueSyp.toLocaleString('ar-SY')} ل.س`
+              <p className="text-xs text-slate-500">نوع الحركة المالية</p>
+              <p className="mt-1 text-sm font-semibold text-slate-900">
+                {report.financialTypes && report.financialTypes.length > 0
+                  ? report.financialTypes.map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft).join(' · ')
                   : 'غير محدد'}
               </p>
             </div>
-          </div>
-
-          <div className="border-b border-slate-200 pb-6">
-            <h3 className="font-display text-sm font-bold text-slate-900">
-              الأصناف البيطرية المطروحة / المطلوبة
-            </h3>
-            {report.products.length === 0 ? (
-              <p className="mt-2 text-xs text-slate-500">لم يتم تحديد أصناف معينة.</p>
-            ) : (
-              <ul className="mt-2.5 space-y-1.5 text-sm text-slate-700">
-                {report.products.map((prod) => (
-                  <li key={prod} className="flex items-start gap-2">
-                    <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-teal-700 shrink-0" />
-                    <span>{prod}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
+            <div>
+              <p className="text-xs text-slate-500">قيمة الفاتورة والعملة</p>
+              <p className="mt-1 font-mono-tabular text-sm font-bold text-teal-800">
+                {amount > 0
+                  ? `${amount.toLocaleString('en-US')} ${CURRENCY_LABELS[currency]}`
+                  : 'غير محدد'}
+              </p>
+            </div>
           </div>
 
           <div className="border-b border-slate-200 pb-6">
@@ -226,10 +240,37 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
             )}
           </div>
 
-          <div className="border-b border-slate-200 pb-6">
-            <h3 className="font-display text-sm font-bold text-slate-900">ملاحظات المندوب</h3>
-            <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-slate-700">
-              {report.notes || 'لا توجد ملاحظات مسجلة.'}
+          <div className="border-b border-slate-200 pb-6 space-y-3">
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              الملاحظات الفنية والمالية (الصوتية والنصية)
+            </h3>
+
+            {report.hasVoiceNote && (
+              <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-4">
+                <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-teal-900">
+                  <Mic className="h-4 w-4 text-teal-700" />
+                  <span>
+                    {VOICE_CATEGORY_LABELS[(report.voiceNoteCategory as VoiceNoteCategory) || 'both']}
+                    {report.voiceNoteDurationSec > 0
+                      ? ` · ${report.voiceNoteDurationSec} ثانية`
+                      : ''}
+                  </span>
+                </div>
+                {loadingVoice ? (
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>جاري تحميل التسجيل الصوتي...</span>
+                  </div>
+                ) : voiceNote?.dataUrl ? (
+                  <audio controls src={voiceNote.dataUrl} className="w-full" />
+                ) : (
+                  <p className="text-xs text-slate-500">تعذر تشغيل المقطع الصوتي.</p>
+                )}
+              </div>
+            )}
+
+            <p className="whitespace-pre-wrap text-sm leading-relaxed text-slate-700">
+              {report.notes || (!report.hasVoiceNote ? 'لا توجد ملاحظات مسجلة.' : '')}
             </p>
           </div>
 
@@ -307,7 +348,7 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
                 maxLength={1000}
                 value={supervisorNotes}
                 onChange={(e) => setSupervisorNotes(e.target.value)}
-                placeholder="مثال: تم اعتماد الطلبية وتوجيه المستودع للشحن..."
+                placeholder="مثال: تم اعتماد الفاتورة ومتابعة التحصيل..."
                 className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
               />
             </div>

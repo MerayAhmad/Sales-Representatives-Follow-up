@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Building2,
   CheckCircle2,
   Clock,
   Download,
@@ -8,22 +9,27 @@ import {
   FileSpreadsheet,
   LayoutGrid,
   MapPin,
+  Mic,
   RefreshCw,
   Search,
   Users,
 } from 'lucide-react';
-import { fetchSupervisorTeam } from '../lib/api';
+import { fetchClients, fetchSupervisorTeam } from '../lib/api';
 import {
+  exportClientsToCsv,
   exportReportsToCsv,
   exportReportsToJson,
   fetchReports,
 } from '../lib/syncService';
 import { ReportDetailDrawer } from './ReportDetailDrawer';
 import {
+  ACTIVE_CLIENT_TYPE_OPTIONS,
   CLIENT_TYPE_LABELS,
+  CURRENCY_SHORT_LABELS,
+  FINANCIAL_TYPE_LABELS,
   REVIEW_STATUS_LABELS,
   SYRIAN_GOVERNORATES,
-  VISIT_PURPOSE_LABELS,
+  type ClientRecord,
   type ClientType,
   type ReviewStatus,
   type UserProfile,
@@ -35,12 +41,13 @@ interface SupervisorDashboardProps {
   isOnline: boolean;
 }
 
-type SupSection = 'reports' | 'geography' | 'team';
+type SupSection = 'reports' | 'clients' | 'geography' | 'team';
 
 export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, isOnline }) => {
   const [section, setSection] = useState<SupSection>('reports');
   const [reports, setReports] = useState<VisitReport[]>([]);
   const [team, setTeam] = useState<UserProfile[]>([]);
+  const [clients, setClients] = useState<ClientRecord[]>([]);
   const [loadingReports, setLoadingReports] = useState(true);
 
   const [searchTerm, setSearchTerm] = useState('');
@@ -49,6 +56,11 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
   const [repFilter, setRepFilter] = useState<string>('all');
   const [clientTypeFilter, setClientTypeFilter] = useState<'all' | ClientType>('all');
   const [dateRangeFilter, setDateRangeFilter] = useState<'all' | 'today' | '7d' | '30d'>('all');
+
+  const [clientSearch, setClientSearch] = useState('');
+  const [clientRepFilter, setClientRepFilter] = useState<string>('all');
+  const [clientCatFilter, setClientCatFilter] = useState<string>('all');
+  const [clientGovFilter, setClientGovFilter] = useState<string>('all');
 
   const [selectedReport, setSelectedReport] = useState<VisitReport | null>(null);
 
@@ -59,12 +71,14 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
     }
     setLoadingReports(true);
     try {
-      const [repRows, teamRows] = await Promise.all([
+      const [repRows, teamRows, clientRows] = await Promise.all([
         fetchReports('role'),
         fetchSupervisorTeam(),
+        fetchClients('role'),
       ]);
       setReports(repRows);
       setTeam(teamRows);
+      setClients(clientRows);
     } finally {
       setLoadingReports(false);
     }
@@ -101,18 +115,37 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
     });
   }, [reports, statusFilter, govFilter, repFilter, clientTypeFilter, dateRangeFilter, searchTerm]);
 
+  const filteredClients = useMemo(() => {
+    const q = clientSearch.trim().toLowerCase();
+    return clients.filter((c) => {
+      if (clientRepFilter !== 'all' && c.repId !== clientRepFilter) return false;
+      if (clientCatFilter !== 'all' && c.clientType !== clientCatFilter) return false;
+      if (clientGovFilter !== 'all' && c.governorate !== clientGovFilter) return false;
+      if (q) {
+        const hay = `${c.clientName} ${c.clientPhone} ${c.repName} ${c.governorate} ${c.area}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [clients, clientRepFilter, clientCatFilter, clientGovFilter, clientSearch]);
+
   const kpis = useMemo(() => {
     const total = filteredReports.length;
     const pending = filteredReports.filter((r) => r.reviewStatus === 'pending').length;
-    const approved = filteredReports.filter((r) => r.reviewStatus === 'approved').length;
-    const totalValue = filteredReports.reduce((acc, r) => acc + (r.orderValueSyp || 0), 0);
-    return { total, pending, approved, totalValue };
+    let totalSyp = 0;
+    let totalUsd = 0;
+    for (const r of filteredReports) {
+      const amount = r.invoiceAmount ?? r.orderValueSyp ?? 0;
+      if (r.invoiceCurrency === 'USD') totalUsd += amount;
+      else totalSyp += amount;
+    }
+    return { total, pending, totalSyp, totalUsd };
   }, [filteredReports]);
 
   const governorateBreakdown = useMemo(() => {
     const map = new Map<
       string,
-      { governorate: string; count: number; gpsCount: number; totalSyp: number }
+      { governorate: string; count: number; gpsCount: number; totalSyp: number; totalUsd: number }
     >();
     for (const r of reports) {
       const curr = map.get(r.governorate) || {
@@ -120,10 +153,13 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
         count: 0,
         gpsCount: 0,
         totalSyp: 0,
+        totalUsd: 0,
       };
       curr.count += 1;
       if (r.hasGps) curr.gpsCount += 1;
-      curr.totalSyp += r.orderValueSyp || 0;
+      const amt = r.invoiceAmount ?? r.orderValueSyp ?? 0;
+      if (r.invoiceCurrency === 'USD') curr.totalUsd += amt;
+      else curr.totalSyp += amt;
       map.set(r.governorate, curr);
     }
     return Array.from(map.values()).sort((a, b) => b.count - a.count);
@@ -149,6 +185,19 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
             >
               <LayoutGrid className="h-4 w-4 shrink-0" />
               <span>تقارير مندوبيّ ({reports.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSection('clients')}
+              className={`flex min-h-[44px] items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                section === 'clients'
+                  ? 'bg-teal-700 text-white font-semibold'
+                  : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Building2 className="h-4 w-4 shrink-0" />
+              <span>عملاء مندوبيّ ({clients.length})</span>
             </button>
 
             <button
@@ -179,26 +228,40 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
           </nav>
 
           <div className="mt-4 hidden border-t border-slate-100 pt-4 lg:block">
-            <p className="px-3 text-xs font-semibold text-slate-500">تصدير تقارير الفريق</p>
+            <p className="px-3 text-xs font-semibold text-slate-500">تصدير البيانات</p>
             <div className="mt-2 space-y-2 px-1">
-              <button
-                type="button"
-                disabled={filteredReports.length === 0}
-                onClick={() => exportReportsToCsv(filteredReports)}
-                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
-              >
-                <FileSpreadsheet className="h-4 w-4" />
-                <span>تصدير CSV لـ Excel</span>
-              </button>
-              <button
-                type="button"
-                disabled={filteredReports.length === 0}
-                onClick={() => exportReportsToJson(filteredReports)}
-                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-              >
-                <Download className="h-4 w-4" />
-                <span>تصدير JSON</span>
-              </button>
+              {section === 'clients' ? (
+                <button
+                  type="button"
+                  disabled={filteredClients.length === 0}
+                  onClick={() => exportClientsToCsv(filteredClients, 'akbaytara_team_clients')}
+                  className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <FileSpreadsheet className="h-4 w-4" />
+                  <span>تصدير قائمة العملاء CSV</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={filteredReports.length === 0}
+                    onClick={() => exportReportsToCsv(filteredReports)}
+                    className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                  >
+                    <FileSpreadsheet className="h-4 w-4" />
+                    <span>تصدير CSV لـ Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={filteredReports.length === 0}
+                    onClick={() => exportReportsToJson(filteredReports)}
+                    className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>تصدير JSON</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -255,15 +318,15 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                 </p>
               </div>
               <div className="rounded-2xl border border-slate-200 bg-white p-4">
-                <p className="text-xs text-slate-500">تقارير معتمدة</p>
-                <p className="mt-2 font-mono-tabular text-2xl font-bold text-emerald-700">
-                  {kpis.approved}
+                <p className="text-xs text-slate-500">إجمالي الفواتير (ل.س)</p>
+                <p className="mt-2 font-mono-tabular text-xl font-bold text-teal-800 sm:text-2xl">
+                  {kpis.totalSyp.toLocaleString('en-US')}
                 </p>
               </div>
               <div className="rounded-2xl border border-slate-200 bg-white p-4">
-                <p className="text-xs text-slate-500">إجمالي الطلبيات (ل.س)</p>
-                <p className="mt-2 font-mono-tabular text-xl font-bold text-teal-800 sm:text-2xl">
-                  {kpis.totalValue.toLocaleString('ar-SY')}
+                <p className="text-xs text-slate-500">إجمالي الفواتير ($)</p>
+                <p className="mt-2 font-mono-tabular text-xl font-bold text-emerald-700 sm:text-2xl">
+                  ${kpis.totalUsd.toLocaleString('en-US')}
                 </p>
               </div>
             </div>
@@ -276,7 +339,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                     type="search"
                     value={searchTerm}
                     onChange={(e) => setSearchTerm(e.target.value)}
-                    placeholder="بحث باسم الصيدلية، المزرعة، المندوب، أو المنطقة..."
+                    placeholder="بحث باسم العميل، المندوب، أو المنطقة..."
                     className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-10 pl-3 text-sm text-slate-900 focus:border-teal-700 focus:bg-white focus:outline-none"
                   />
                 </div>
@@ -352,9 +415,9 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                   className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-700 focus:border-teal-700 focus:outline-none"
                 >
                   <option value="all">كل أنواع العملاء</option>
-                  {(Object.keys(CLIENT_TYPE_LABELS) as ClientType[]).map((key) => (
-                    <option key={key} value={key}>
-                      {CLIENT_TYPE_LABELS[key]}
+                  {ACTIVE_CLIENT_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
@@ -374,7 +437,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
               ) : filteredReports.length === 0 ? (
                 <div className="p-10 text-center">
                   <p className="text-sm font-semibold text-slate-700">
-                    لا توجد تقارير من مندوبيك حتى الآن
+                    لا توجد تقارير مطابقة حالياً
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
                     تصل هنا تقارير المندوبين المربوطين بحسابك فور إرسالها أو مزامنتها.
@@ -382,79 +445,233 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                 </div>
               ) : (
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[820px] text-right text-sm">
+                  <table className="w-full min-w-[860px] text-right text-sm">
                     <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                       <tr>
                         <th className="px-4 py-3">العميل والمنطقة</th>
                         <th className="px-4 py-3">المندوب</th>
-                        <th className="px-4 py-3">هدف الزيارة</th>
-                        <th className="px-4 py-3">GPS / الصور</th>
-                        <th className="px-4 py-3 text-left">الطلبية (ل.س)</th>
+                        <th className="px-4 py-3">الحركة المالية</th>
+                        <th className="px-4 py-3">المرفقات</th>
+                        <th className="px-4 py-3 text-left">قيمة الفاتورة</th>
                         <th className="px-4 py-3">الحالة</th>
                         <th className="px-4 py-3">التاريخ</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredReports.map((report) => (
-                        <tr
-                          key={report.id}
-                          onClick={() => setSelectedReport(report)}
-                          className="cursor-pointer transition-colors hover:bg-slate-50"
-                        >
-                          <td className="px-4 py-3.5">
-                            <p className="font-semibold text-slate-900">{report.clientName}</p>
-                            <p className="mt-0.5 text-xs text-slate-500">
-                              <span>{report.governorate}</span>
-                              {report.area && (
-                                <>
-                                  <span className="mx-1" aria-hidden="true">·</span>
-                                  <span>{report.area}</span>
-                                </>
-                              )}
-                              <span className="mx-1" aria-hidden="true">·</span>
-                              <span>{CLIENT_TYPE_LABELS[report.clientType]}</span>
-                            </p>
-                          </td>
-                          <td className="px-4 py-3.5 text-xs font-medium text-slate-800">
-                            {report.repName}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs text-slate-700">
-                            {VISIT_PURPOSE_LABELS[report.visitPurpose]}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs text-slate-600 tabular-nums">
-                            {report.hasGps ? 'GPS موثق' : 'بدون GPS'}
-                            {report.photoCount > 0 ? ` · ${report.photoCount} صور` : ''}
-                          </td>
-                          <td
-                            className="px-4 py-3.5 text-left font-mono-tabular text-xs font-semibold text-slate-900"
-                            dir="ltr"
+                      {filteredReports.map((report) => {
+                        const amount = report.invoiceAmount ?? report.orderValueSyp ?? 0;
+                        const currency = report.invoiceCurrency || 'SYP';
+                        return (
+                          <tr
+                            key={report.id}
+                            onClick={() => setSelectedReport(report)}
+                            className="cursor-pointer transition-colors hover:bg-slate-50"
                           >
-                            {report.orderValueSyp > 0
-                              ? report.orderValueSyp.toLocaleString('en-US')
-                              : '—'}
+                            <td className="px-4 py-3.5">
+                              <p className="font-semibold text-slate-900">{report.clientName}</p>
+                              <p className="mt-0.5 text-xs text-slate-500">
+                                <span>{CLIENT_TYPE_LABELS[report.clientType] || report.clientType}</span>
+                                <span className="mx-1" aria-hidden="true">·</span>
+                                <span>{report.governorate}</span>
+                                {report.area && (
+                                  <>
+                                    <span className="mx-1" aria-hidden="true">·</span>
+                                    <span>{report.area}</span>
+                                  </>
+                                )}
+                              </p>
+                            </td>
+                            <td className="px-4 py-3.5 text-xs font-medium text-slate-800">
+                              {report.repName}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs text-slate-700">
+                              {report.financialTypes && report.financialTypes.length > 0
+                                ? report.financialTypes
+                                    .map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft)
+                                    .join(' + ')
+                                : '—'}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs text-slate-600 tabular-nums">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span>{report.hasGps ? 'GPS' : 'بدون GPS'}</span>
+                                {report.hasVoiceNote && (
+                                  <span className="inline-flex items-center gap-0.5 text-teal-700 font-medium">
+                                    <Mic className="h-3.5 w-3.5" />
+                                    <span>صوت</span>
+                                  </span>
+                                )}
+                                {report.photoCount > 0 && <span>· {report.photoCount} صور</span>}
+                              </div>
+                            </td>
+                            <td
+                              className="px-4 py-3.5 text-left font-mono-tabular text-xs font-semibold text-slate-900"
+                              dir="ltr"
+                            >
+                              {amount > 0
+                                ? `${amount.toLocaleString('en-US')} ${CURRENCY_SHORT_LABELS[currency]}`
+                                : '—'}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs font-semibold">
+                              {report.reviewStatus === 'approved' && (
+                                <span className="inline-flex items-center gap-1 text-emerald-700">
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  <span>{REVIEW_STATUS_LABELS.approved}</span>
+                                </span>
+                              )}
+                              {report.reviewStatus === 'pending' && (
+                                <span className="inline-flex items-center gap-1 text-amber-700">
+                                  <Clock className="h-3.5 w-3.5" />
+                                  <span>{REVIEW_STATUS_LABELS.pending}</span>
+                                </span>
+                              )}
+                              {report.reviewStatus === 'follow_up' && (
+                                <span className="inline-flex items-center gap-1 text-red-700">
+                                  <AlertCircle className="h-3.5 w-3.5" />
+                                  <span>{REVIEW_STATUS_LABELS.follow_up}</span>
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-500">
+                              {new Date(report.visitedAtIso).toLocaleDateString('ar-SY')}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {section === 'clients' && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  عملاء المندوبين التابعين لك
+                </h1>
+                <p className="mt-1 text-xs text-slate-500">
+                  {user.role === 'admin'
+                    ? 'قائمة عملاء كافة المندوبين في النظام'
+                    : 'تظهر هنا حصراً معلومات عملاء المندوبين المربوطين بحسابك'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={filteredClients.length === 0}
+                onClick={() => exportClientsToCsv(filteredClients, 'akbaytara_team_clients')}
+                className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40 lg:hidden"
+              >
+                <FileSpreadsheet className="h-4 w-4" />
+                <span>تصدير CSV</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 md:grid-cols-4">
+              <div className="relative">
+                <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={clientSearch}
+                  onChange={(e) => setClientSearch(e.target.value)}
+                  placeholder="بحث باسم العميل أو الهاتف..."
+                  className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-3 text-sm focus:border-teal-700 focus:bg-white focus:outline-none"
+                />
+              </div>
+
+              <select
+                value={clientRepFilter}
+                onChange={(e) => setClientRepFilter(e.target.value)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل المندوبين</option>
+                {team.map((m) => (
+                  <option key={m.uid} value={m.uid}>
+                    {m.fullName}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={clientCatFilter}
+                onChange={(e) => setClientCatFilter(e.target.value)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل أنواع العملاء</option>
+                {ACTIVE_CLIENT_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={clientGovFilter}
+                onChange={(e) => setClientGovFilter(e.target.value)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل المحافظات</option>
+                {SYRIAN_GOVERNORATES.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+              {filteredClients.length === 0 ? (
+                <p className="p-8 text-center text-sm text-slate-600">
+                  لا يوجد عملاء مسجلون لدى مندوبيك حتى الآن.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[780px] text-right text-sm">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                      <tr>
+                        <th className="px-4 py-3">اسم العميل</th>
+                        <th className="px-4 py-3">النوع</th>
+                        <th className="px-4 py-3">الهاتف</th>
+                        <th className="px-4 py-3">المحافظة والمنطقة</th>
+                        <th className="px-4 py-3">المندوب</th>
+                        <th className="px-4 py-3">GPS</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredClients.map((c) => (
+                        <tr key={c.id} className="hover:bg-slate-50">
+                          <td className="px-4 py-3.5 font-semibold text-slate-900">
+                            {c.clientName}
                           </td>
-                          <td className="px-4 py-3.5 text-xs font-semibold">
-                            {report.reviewStatus === 'approved' && (
-                              <span className="inline-flex items-center gap-1 text-emerald-700">
-                                <CheckCircle2 className="h-3.5 w-3.5" />
-                                <span>{REVIEW_STATUS_LABELS.approved}</span>
-                              </span>
-                            )}
-                            {report.reviewStatus === 'pending' && (
-                              <span className="inline-flex items-center gap-1 text-amber-700">
-                                <Clock className="h-3.5 w-3.5" />
-                                <span>{REVIEW_STATUS_LABELS.pending}</span>
-                              </span>
-                            )}
-                            {report.reviewStatus === 'follow_up' && (
-                              <span className="inline-flex items-center gap-1 text-red-700">
-                                <AlertCircle className="h-3.5 w-3.5" />
-                                <span>{REVIEW_STATUS_LABELS.follow_up}</span>
-                              </span>
-                            )}
+                          <td className="px-4 py-3.5 text-xs font-medium text-slate-700">
+                            {CLIENT_TYPE_LABELS[c.clientType] || c.clientType}
                           </td>
-                          <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-500">
-                            {new Date(report.visitedAtIso).toLocaleDateString('ar-SY')}
+                          <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-700" dir="ltr">
+                            {c.clientPhone || '—'}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs text-slate-600">
+                            {c.governorate}
+                            {c.area ? ` · ${c.area}` : ''}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs font-medium text-teal-800">
+                            {c.repName}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs">
+                            {c.hasGps ? (
+                              <a
+                                href={`https://maps.google.com/?q=${c.gpsLat},${c.gpsLng}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-teal-700 hover:underline"
+                              >
+                                <MapPin className="h-3.5 w-3.5" />
+                                <span>خريطة</span>
+                              </a>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -463,7 +680,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                 </div>
               )}
             </div>
-          </>
+          </div>
         )}
 
         {section === 'geography' && (
@@ -506,9 +723,15 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                           </span>
                         </div>
                         <div className="flex justify-between">
-                          <span>حجم الطلبيات</span>
+                          <span>فواتير ل.س</span>
                           <span className="font-mono-tabular font-semibold text-slate-800">
-                            {item.totalSyp.toLocaleString('ar-SY')} ل.س
+                            {item.totalSyp.toLocaleString('en-US')} ل.س
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>فواتير دولار</span>
+                          <span className="font-mono-tabular font-semibold text-emerald-700">
+                            ${item.totalUsd.toLocaleString('en-US')}
                           </span>
                         </div>
                       </div>
@@ -574,7 +797,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                 المندوبون المربوطون بك
               </h1>
               <p className="mt-1 text-xs text-slate-500">
-                قائمة المندوبين المعينين لك من قبل مدير النظام لمتابعة تقاريرهم
+                قائمة المندوبين المعينين لك من قبل مدير النظام لمتابعة عملائهم وتقاريرهم
               </p>
             </div>
 
@@ -587,6 +810,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                 <div className="divide-y divide-slate-100">
                   {team.map((member) => {
                     const memberReports = reports.filter((r) => r.repId === member.uid).length;
+                    const memberClients = clients.filter((c) => c.repId === member.uid).length;
                     return (
                       <div
                         key={member.uid}
@@ -618,6 +842,9 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                         </div>
 
                         <div className="flex items-center gap-4 text-xs">
+                          <span className="font-mono-tabular font-semibold text-teal-800">
+                            {memberClients} عميل
+                          </span>
                           <span className="font-mono-tabular font-semibold text-slate-700">
                             {memberReports} تقرير
                           </span>

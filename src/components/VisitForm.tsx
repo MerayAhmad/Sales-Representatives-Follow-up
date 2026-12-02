@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Check,
@@ -6,80 +6,178 @@ import {
   ExternalLink,
   ImagePlus,
   Loader2,
+  Lock,
   MapPin,
+  Mic,
   Save,
   Send,
+  Square,
   Trash2,
+  UserPlus,
 } from 'lucide-react';
 import {
   compressImageToDataUrl,
+  generateClientRecordId,
   generateClientReportId,
+  saveOutboxClient,
   saveOutboxReport,
 } from '../lib/offlineDb';
-import { syncSingleOutboxReport } from '../lib/syncService';
+import { syncSingleOutboxClient, syncSingleOutboxReport } from '../lib/syncService';
 import {
+  ACTIVE_CLIENT_TYPE_OPTIONS,
   CLIENT_TYPE_LABELS,
-  STOCK_AVAILABILITY_LABELS,
+  CURRENCY_LABELS,
+  FINANCIAL_TYPE_OPTIONS,
   SYRIAN_GOVERNORATES,
-  VET_PRODUCT_OPTIONS,
-  VISIT_PURPOSE_LABELS,
+  VOICE_CATEGORY_LABELS,
+  type ActiveClientType,
+  type ClientRecord,
   type ClientType,
+  type FinancialTransactionType,
+  type InvoiceCurrency,
+  type LocalOutboxClient,
   type LocalOutboxReport,
-  type StockAvailability,
   type UserProfile,
   type VisitPhotoDraft,
-  type VisitPurpose,
+  type VoiceNoteCategory,
+  type VoiceNoteDraft,
 } from '../types/field';
 
 interface VisitFormProps {
   user: UserProfile;
   isOnline: boolean;
+  clients: ClientRecord[];
+  preselectedClient?: ClientRecord | null;
   initialDraft?: LocalOutboxReport | null;
   onSaved: (outcome: 'draft' | 'queued' | 'synced', message: string) => void;
+  onClientsChanged: () => Promise<void>;
   onCancelEdit?: () => void;
+}
+
+function normalizeToActiveClientType(t?: ClientType): ActiveClientType {
+  if (t === 'doctor' || t === 'vet_clinic') return 'doctor';
+  if (t === 'breeder' || t === 'poultry_farm' || t === 'livestock_farm') return 'breeder';
+  return 'pharmacy';
+}
+
+function pickSupportedAudioMime(): string {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+    'audio/ogg',
+  ];
+  for (const mime of candidates) {
+    if (MediaRecorder.isTypeSupported(mime)) return mime;
+  }
+  return '';
+}
+
+function formatSeconds(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export const VisitForm: React.FC<VisitFormProps> = ({
   user,
   isOnline,
+  clients,
+  preselectedClient,
   initialDraft,
   onSaved,
+  onClientsChanged,
   onCancelEdit,
 }) => {
   const [clientReportId] = useState(
     () => initialDraft?.clientReportId || generateClientReportId(user.uid)
   );
-  const [governorate, setGovernorate] = useState(
-    initialDraft?.governorate || user.governorate || SYRIAN_GOVERNORATES[0]
-  );
-  const [area, setArea] = useState(initialDraft?.area || '');
-  const [clientName, setClientName] = useState(initialDraft?.clientName || '');
-  const [clientType, setClientType] = useState<ClientType>(
-    initialDraft?.clientType || 'vet_pharmacy'
-  );
-  const [clientPhone, setClientPhone] = useState(initialDraft?.clientPhone || '');
-  const [visitPurpose, setVisitPurpose] = useState<VisitPurpose>(
-    initialDraft?.visitPurpose || 'order'
-  );
-  const [selectedProducts, setSelectedProducts] = useState<string[]>(
-    initialDraft?.products || []
-  );
-  const [customProduct, setCustomProduct] = useState('');
-  const [stockAvailability, setStockAvailability] = useState<StockAvailability>(
-    initialDraft?.stockAvailability || 'full'
-  );
-  const [orderValueSyp, setOrderValueSyp] = useState<string>(
-    initialDraft && initialDraft.orderValueSyp > 0 ? String(initialDraft.orderValueSyp) : ''
-  );
-  const [notes, setNotes] = useState(initialDraft?.notes || '');
 
-  const [hasGps, setHasGps] = useState(initialDraft?.hasGps || false);
-  const [gpsLat, setGpsLat] = useState<number>(initialDraft?.gpsLat || 0);
-  const [gpsLng, setGpsLng] = useState<number>(initialDraft?.gpsLng || 0);
-  const [gpsAccuracy, setGpsAccuracy] = useState<number>(initialDraft?.gpsAccuracy || 0);
+  // Determine initial client selection mode
+  const initialSelectedClientId =
+    initialDraft?.clientId || preselectedClient?.id || '';
+  const initialSelectedClientObj =
+    clients.find((c) => c.id === initialSelectedClientId) || preselectedClient || null;
+
+  const [clientMode, setClientMode] = useState<'existing' | 'new'>(() => {
+    if (initialSelectedClientObj) return 'existing';
+    if (initialDraft) return 'new';
+    return clients.length > 0 ? 'existing' : 'new';
+  });
+  const [selectedClientId, setSelectedClientId] = useState<string>(
+    initialSelectedClientObj?.id || ''
+  );
+  const [saveNewClientToDirectory, setSaveNewClientToDirectory] = useState(true);
+
+  // 1-5: Client basic info
+  const [clientName, setClientName] = useState(
+    initialSelectedClientObj?.clientName || initialDraft?.clientName || ''
+  );
+  const [clientType, setClientType] = useState<ActiveClientType>(() =>
+    normalizeToActiveClientType(
+      initialSelectedClientObj?.clientType || initialDraft?.clientType || 'doctor'
+    )
+  );
+  const [clientPhone, setClientPhone] = useState(
+    initialSelectedClientObj?.clientPhone || initialDraft?.clientPhone || ''
+  );
+  const [governorate, setGovernorate] = useState(
+    initialSelectedClientObj?.governorate ||
+      initialDraft?.governorate ||
+      user.governorate ||
+      SYRIAN_GOVERNORATES[0]
+  );
+  const [area, setArea] = useState(
+    initialSelectedClientObj?.area || initialDraft?.area || ''
+  );
+
+  // 6: GPS
+  const [hasGps, setHasGps] = useState(
+    initialDraft?.hasGps ?? initialSelectedClientObj?.hasGps ?? false
+  );
+  const [gpsLat, setGpsLat] = useState<number>(
+    initialDraft?.gpsLat ?? initialSelectedClientObj?.gpsLat ?? 0
+  );
+  const [gpsLng, setGpsLng] = useState<number>(
+    initialDraft?.gpsLng ?? initialSelectedClientObj?.gpsLng ?? 0
+  );
+  const [gpsAccuracy, setGpsAccuracy] = useState<number>(
+    initialDraft?.gpsAccuracy ?? initialSelectedClientObj?.gpsAccuracy ?? 0
+  );
   const [gpsLoading, setGpsLoading] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
 
+  // 7-8: Financial Transaction Checkboxes & Invoice Value + Currency
+  const [financialTypes, setFinancialTypes] = useState<FinancialTransactionType[]>(
+    initialDraft?.financialTypes || []
+  );
+  const [invoiceAmount, setInvoiceAmount] = useState<string>(
+    initialDraft && initialDraft.invoiceAmount > 0 ? String(initialDraft.invoiceAmount) : ''
+  );
+  const [invoiceCurrency, setInvoiceCurrency] = useState<InvoiceCurrency>(
+    initialDraft?.invoiceCurrency || 'SYP'
+  );
+
+  // Voice Note (Technical or Financial) + Optional text note
+  const [voiceCategory, setVoiceCategory] = useState<VoiceNoteCategory>(
+    initialDraft?.voiceNote?.category || 'both'
+  );
+  const [voiceNote, setVoiceNote] = useState<VoiceNoteDraft | null>(
+    initialDraft?.voiceNote || null
+  );
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+
+  const [notes, setNotes] = useState(initialDraft?.notes || '');
+
+  // Field Photos
   const [photos, setPhotos] = useState<VisitPhotoDraft[]>(initialDraft?.photos || []);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -87,6 +185,53 @@ export const VisitForm: React.FC<VisitFormProps> = ({
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
+
+  const isLockedRegisteredClient = clientMode === 'existing' && Boolean(selectedClientId);
+
+  // Cleanup active mic stream on unmount
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
+      if (audioStreamRef.current) {
+        audioStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
+
+  const handleSelectExistingClient = (id: string) => {
+    setSelectedClientId(id);
+    const chosen = clients.find((c) => c.id === id);
+    if (!chosen) return;
+    setClientName(chosen.clientName);
+    setClientType(normalizeToActiveClientType(chosen.clientType));
+    setClientPhone(chosen.clientPhone || '');
+    setGovernorate(chosen.governorate || user.governorate || SYRIAN_GOVERNORATES[0]);
+    setArea(chosen.area || '');
+    if (chosen.hasGps) {
+      setHasGps(true);
+      setGpsLat(chosen.gpsLat);
+      setGpsLng(chosen.gpsLng);
+      setGpsAccuracy(chosen.gpsAccuracy);
+    }
+  };
+
+  const switchToNewClientMode = () => {
+    setClientMode('new');
+    setSelectedClientId('');
+    setClientName('');
+    setClientType('doctor');
+    setClientPhone('');
+    setGovernorate(user.governorate || SYRIAN_GOVERNORATES[0]);
+    setArea('');
+    setSaveNewClientToDirectory(true);
+  };
+
+  const switchToExistingClientMode = () => {
+    setClientMode('existing');
+    if (clients.length > 0 && !selectedClientId) {
+      handleSelectExistingClient(clients[0].id);
+    }
+  };
 
   const captureGps = () => {
     if (!navigator.geolocation) {
@@ -117,23 +262,95 @@ export const VisitForm: React.FC<VisitFormProps> = ({
     );
   };
 
-  const toggleProduct = (product: string) => {
-    setSelectedProducts((prev) => {
-      if (prev.includes(product)) {
-        return prev.filter((item) => item !== product);
-      }
-      if (prev.length >= 15) return prev;
-      return [...prev, product];
-    });
+  const toggleFinancialType = (type: FinancialTransactionType) => {
+    setFinancialTypes((prev) =>
+      prev.includes(type) ? prev.filter((item) => item !== type) : [...prev, type]
+    );
   };
 
-  const addCustomProduct = () => {
-    const clean = customProduct.trim().slice(0, 80);
-    if (!clean) return;
-    if (!selectedProducts.includes(clean) && selectedProducts.length < 15) {
-      setSelectedProducts((prev) => [...prev, clean]);
+  const stopRecording = () => {
+    if (recordTimerRef.current) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
     }
-    setCustomProduct('');
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecording(false);
+  };
+
+  const startRecording = async () => {
+    setVoiceError(null);
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setVoiceError('المتصفح الحالي لا يدعم التسجيل الصوتي المباشر. يمكنك كتابة الملاحظات أدناه.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioStreamRef.current = stream;
+
+      const preferredMime = pickSupportedAudioMime();
+      const recorder = new MediaRecorder(stream, {
+        ...(preferredMime ? { mimeType: preferredMime } : {}),
+        audioBitsPerSecond: 24000,
+      });
+
+      audioChunksRef.current = [];
+      let elapsed = 0;
+      setRecordSeconds(0);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        audioStreamRef.current = null;
+
+        const actualMime = recorder.mimeType || preferredMime || 'audio/webm';
+        const blob = new Blob(audioChunksRef.current, { type: actualMime });
+        if (blob.size === 0) {
+          setVoiceError('لم يتم التقاط أي صوت. يرجى المحاولة مرة أخرى.');
+          return;
+        }
+
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const dataUrl = String(reader.result || '');
+          if (dataUrl.length > 470000) {
+            setVoiceError(
+              'التسجيل الصوتي طويل جداً للحفظ السريع. يرجى تسجيل رسالة أقصر (حتى ٦٠ ثانية).'
+            );
+            return;
+          }
+          setVoiceNote({
+            dataUrl,
+            mimeType: actualMime,
+            durationSec: Math.max(1, elapsed),
+            category: voiceCategory,
+            sizeKb: Math.round(blob.size / 1024),
+          });
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(500);
+      setIsRecording(true);
+
+      recordTimerRef.current = window.setInterval(() => {
+        elapsed += 1;
+        setRecordSeconds(elapsed);
+        if (elapsed >= 75) {
+          stopRecording();
+        }
+      }, 1000);
+    } catch {
+      setVoiceError('يرجى السماح بالوصول إلى الميكروفون من إعدادات المتصفح لتسجيل الملاحظة الصوتية.');
+    }
   };
 
   const handlePhotoFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -162,46 +379,95 @@ export const VisitForm: React.FC<VisitFormProps> = ({
     }
   };
 
-  const buildReportPayload = (syncState: 'draft' | 'pending_sync'): LocalOutboxReport => ({
-    clientReportId,
-    repId: user.uid,
-    repName: user.fullName,
-    governorate,
-    area: area.trim().slice(0, 100),
-    clientName: clientName.trim().slice(0, 120),
-    clientType,
-    clientPhone: clientPhone.trim().slice(0, 30),
-    visitPurpose,
-    products: selectedProducts.slice(0, 15),
-    stockAvailability,
-    orderValueSyp: Math.max(0, Number(orderValueSyp) || 0),
-    notes: notes.trim().slice(0, 1500),
-    hasGps,
-    gpsLat,
-    gpsLng,
-    gpsAccuracy,
-    photos,
-    visitedAtIso: initialDraft?.visitedAtIso || new Date().toISOString(),
-    syncState,
-    updatedAtIso: new Date().toISOString(),
-  });
-
   const handleSave = async (mode: 'draft' | 'submit') => {
     setFormError(null);
 
-    if (mode === 'submit' && clientName.trim().length < 2) {
-      setFormError('يرجى إدخال اسم الصيدلية البيطرية أو المزرعة أو الطبيب قبل الإرسال.');
-      return;
-    }
-    if (mode === 'draft' && clientName.trim().length < 2) {
-      setFormError('اكتب اسم العميل على الأقل لحفظ المسودة.');
+    if (isRecording) {
+      setFormError('يرجى إيقاف التسجيل الصوتي أولاً قبل الحفظ أو الإرسال.');
       return;
     }
 
+    if (clientMode === 'existing' && !selectedClientId) {
+      setFormError('يرجى اختيار العميل من القائمة المنسدلة أو الضغط على إضافة عميل جديد.');
+      return;
+    }
+
+    if (clientName.trim().length < 2) {
+      setFormError('يرجى إدخال اسم العميل (حرفان على الأقل).');
+      return;
+    }
+
+    if (mode === 'submit' && financialTypes.length === 0) {
+      setFormError('يرجى اختيار نوع الحركة المالية (فاتورة نقدي / دين / من حساب).');
+      return;
+    }
+
+    const parsedAmount = Math.max(0, Number(invoiceAmount) || 0);
+    const cleanVoiceNote: VoiceNoteDraft | null = voiceNote
+      ? { ...voiceNote, category: voiceCategory }
+      : null;
+
     setSubmitting(true);
     try {
+      let effectiveClientId = selectedClientId;
+
+      // If creating a new client with directory save enabled, persist client locally (+ sync if online)
+      if (clientMode === 'new' && saveNewClientToDirectory && mode === 'submit') {
+        const now = new Date().toISOString();
+        const newClientId = generateClientRecordId(user.uid);
+        effectiveClientId = newClientId;
+        const newClient: LocalOutboxClient = {
+          id: newClientId,
+          repId: user.uid,
+          repName: user.fullName,
+          supervisorId: user.supervisorId || null,
+          supervisorName: user.supervisorName || '',
+          clientName: clientName.trim().slice(0, 120),
+          clientType,
+          clientPhone: clientPhone.trim().slice(0, 30),
+          governorate,
+          area: area.trim().slice(0, 100),
+          hasGps,
+          gpsLat,
+          gpsLng,
+          gpsAccuracy,
+          createdAt: now,
+          updatedAt: now,
+          syncState: 'pending_sync',
+        };
+        await saveOutboxClient(newClient);
+        if (isOnline) {
+          await syncSingleOutboxClient(newClient);
+        }
+        await onClientsChanged();
+      }
+
       const targetState = mode === 'draft' ? 'draft' : 'pending_sync';
-      const payload = buildReportPayload(targetState);
+      const payload: LocalOutboxReport = {
+        clientReportId,
+        clientId: effectiveClientId || undefined,
+        repId: user.uid,
+        repName: user.fullName,
+        governorate,
+        area: area.trim().slice(0, 100),
+        clientName: clientName.trim().slice(0, 120),
+        clientType,
+        clientPhone: clientPhone.trim().slice(0, 30),
+        financialTypes,
+        invoiceAmount: parsedAmount,
+        invoiceCurrency,
+        voiceNote: cleanVoiceNote,
+        notes: notes.trim().slice(0, 1500),
+        hasGps,
+        gpsLat,
+        gpsLng,
+        gpsAccuracy,
+        photos,
+        visitedAtIso: initialDraft?.visitedAtIso || new Date().toISOString(),
+        syncState: targetState,
+        updatedAtIso: new Date().toISOString(),
+      };
+
       await saveOutboxReport(payload);
 
       if (mode === 'draft') {
@@ -254,59 +520,146 @@ export const VisitForm: React.FC<VisitFormProps> = ({
 
       {/* 01. بيانات العميل والموقع الإداري */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <h3 className="font-display text-base font-bold text-slate-900">
-          ٠١. بيانات العميل والمنطقة
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="font-display text-base font-bold text-slate-900">
+            ٠١. بيانات العميل والمنطقة
+          </h3>
+
+          {clients.length > 0 && (
+            <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={switchToExistingClientMode}
+                className={`min-h-[36px] rounded-lg px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  clientMode === 'existing'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600'
+                }`}
+              >
+                اختيار من عملائي ({clients.length})
+              </button>
+              <button
+                type="button"
+                onClick={switchToNewClientMode}
+                className={`inline-flex min-h-[36px] items-center gap-1 rounded-lg px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  clientMode === 'new'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600'
+                }`}
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                <span>عميل جديد</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {clientMode === 'existing' && clients.length > 0 && (
+          <div className="mt-4 rounded-xl border border-teal-200 bg-teal-50/50 p-4">
+            <label className="block text-sm font-semibold text-slate-900">
+              اختر اسم العميل من قائمتك <span className="text-red-600">*</span>
+            </label>
+            <select
+              value={selectedClientId}
+              onChange={(e) => handleSelectExistingClient(e.target.value)}
+              className="mt-2 min-h-[46px] w-full rounded-xl border border-teal-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900 focus:border-teal-700 focus:outline-none"
+            >
+              <option value="">-- اختر العميل --</option>
+              {clients.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.clientName} — {CLIENT_TYPE_LABELS[c.clientType]} ({c.governorate}
+                  {c.area ? ` / ${c.area}` : ''})
+                </option>
+              ))}
+            </select>
+            {selectedClientId && (
+              <p className="mt-2 flex items-center gap-1.5 text-xs font-medium text-teal-900">
+                <Lock className="h-3.5 w-3.5 shrink-0" />
+                <span>تم جلب البيانات الأساسية الثابتة للعميل ولا يمكن تعديلها من النموذج.</span>
+              </p>
+            )}
+          </div>
+        )}
 
         <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {/* 1- اسم العميل */}
           <div className="sm:col-span-2">
             <label className="block text-sm font-medium text-slate-800">
-              اسم الصيدلية البيطرية / المزرعة / الطبيب <span className="text-red-600">*</span>
+              ١- اسم العميل <span className="text-red-600">*</span>
             </label>
             <input
               type="text"
               maxLength={120}
+              readOnly={isLockedRegisteredClient}
               value={clientName}
               onChange={(e) => setClientName(e.target.value)}
-              placeholder="مثال: صيدلية الشفاء البيطرية · مدجنة البركة"
-              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
+              placeholder="اسم الطبيب أو المربي أو الصيدلية"
+              className={`mt-1.5 min-h-[44px] w-full rounded-xl border px-3.5 py-2.5 text-sm focus:outline-none ${
+                isLockedRegisteredClient
+                  ? 'cursor-not-allowed border-slate-200 bg-slate-50 text-slate-700'
+                  : 'border-slate-300 bg-white text-slate-900 focus:border-teal-700'
+              }`}
             />
           </div>
 
-          <div>
-            <label className="block text-sm font-medium text-slate-800">نوع العميل</label>
-            <select
-              value={clientType}
-              onChange={(e) => setClientType(e.target.value as ClientType)}
-              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
-            >
-              {(Object.keys(CLIENT_TYPE_LABELS) as ClientType[]).map((key) => (
-                <option key={key} value={key}>
-                  {CLIENT_TYPE_LABELS[key]}
-                </option>
-              ))}
-            </select>
+          {/* 2- نوع العميل: طبيب أو مربي أو صيدلية */}
+          <div className="sm:col-span-2">
+            <label className="block text-sm font-medium text-slate-800">
+              ٢- نوع العميل <span className="text-red-600">*</span>
+            </label>
+            <div className="mt-2 grid grid-cols-3 gap-2">
+              {ACTIVE_CLIENT_TYPE_OPTIONS.map((opt) => {
+                const active = clientType === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={isLockedRegisteredClient}
+                    onClick={() => setClientType(opt.value)}
+                    className={`min-h-[44px] rounded-xl border px-3 py-2 text-sm font-semibold transition-colors ${
+                      active
+                        ? 'border-teal-700 bg-teal-700 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    } disabled:cursor-not-allowed disabled:opacity-80`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
+          {/* 3- هاتف العميل */}
           <div>
-            <label className="block text-sm font-medium text-slate-800">هاتف العميل (اختياري)</label>
+            <label className="block text-sm font-medium text-slate-800">٣- هاتف العميل</label>
             <input
               type="tel"
               maxLength={30}
+              readOnly={isLockedRegisteredClient}
               value={clientPhone}
               onChange={(e) => setClientPhone(e.target.value)}
               placeholder="09xxxxxxxx"
               dir="ltr"
-              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-right text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
+              className={`mt-1.5 min-h-[44px] w-full rounded-xl border px-3.5 py-2.5 text-right text-sm focus:outline-none ${
+                isLockedRegisteredClient
+                  ? 'cursor-not-allowed border-slate-200 bg-slate-50 text-slate-700'
+                  : 'border-slate-300 bg-white text-slate-900 focus:border-teal-700'
+              }`}
             />
           </div>
 
+          {/* 4- المحافظة */}
           <div>
-            <label className="block text-sm font-medium text-slate-800">المحافظة</label>
+            <label className="block text-sm font-medium text-slate-800">٤- المحافظة</label>
             <select
+              disabled={isLockedRegisteredClient}
               value={governorate}
               onChange={(e) => setGovernorate(e.target.value)}
-              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
+              className={`mt-1.5 min-h-[44px] w-full rounded-xl border px-3.5 py-2.5 text-sm focus:outline-none ${
+                isLockedRegisteredClient
+                  ? 'cursor-not-allowed border-slate-200 bg-slate-50 text-slate-700'
+                  : 'border-slate-300 bg-white text-slate-900 focus:border-teal-700'
+              }`}
             >
               {SYRIAN_GOVERNORATES.map((gov) => (
                 <option key={gov} value={gov}>
@@ -316,17 +669,39 @@ export const VisitForm: React.FC<VisitFormProps> = ({
             </select>
           </div>
 
-          <div>
-            <label className="block text-sm font-medium text-slate-800">المدينة / القرية / الحي</label>
+          {/* 5- المدينة / القرية / الحي */}
+          <div className="sm:col-span-2">
+            <label className="block text-sm font-medium text-slate-800">
+              ٥- المدينة / القرية / الحي
+            </label>
             <input
               type="text"
               maxLength={100}
+              readOnly={isLockedRegisteredClient}
               value={area}
               onChange={(e) => setArea(e.target.value)}
-              placeholder="مثال: معضمية الشام / منطقة المداجن"
-              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
+              placeholder="مثال: دوما / منطقة المزارع"
+              className={`mt-1.5 min-h-[44px] w-full rounded-xl border px-3.5 py-2.5 text-sm focus:outline-none ${
+                isLockedRegisteredClient
+                  ? 'cursor-not-allowed border-slate-200 bg-slate-50 text-slate-700'
+                  : 'border-slate-300 bg-white text-slate-900 focus:border-teal-700'
+              }`}
             />
           </div>
+
+          {clientMode === 'new' && (
+            <div className="sm:col-span-2">
+              <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-medium text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={saveNewClientToDirectory}
+                  onChange={(e) => setSaveNewClientToDirectory(e.target.checked)}
+                  className="h-4 w-4 accent-teal-700"
+                />
+                <span>حفظ هذا العميل في قائمتي ليظهر في القائمة المنسدلة بالزيارات القادمة</span>
+              </label>
+            </div>
+          )}
         </div>
       </section>
 
@@ -334,7 +709,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-display text-base font-bold text-slate-900">
-            ٠٢. تحديد الموقع الجغرافي (GPS)
+            ٦- تحديد الموقع الجغرافي (GPS)
           </h3>
           <span className="text-xs text-slate-500">يعمل عبر الأقمار الصناعية دون إنترنت</span>
         </div>
@@ -390,64 +765,34 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         )}
       </section>
 
-      {/* 03. تفاصيل الزيارة والأدوية البيطرية */}
+      {/* 03. الحركة المالية وقيمة الفاتورة والعملة */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <h3 className="font-display text-base font-bold text-slate-900">
-          ٠٣. تفاصيل الزيارة والأدوية البيطرية
+          ٧ و ٨- الحركة المالية وقيمة الفاتورة
         </h3>
 
-        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label className="block text-sm font-medium text-slate-800">هدف الزيارة</label>
-            <select
-              value={visitPurpose}
-              onChange={(e) => setVisitPurpose(e.target.value as VisitPurpose)}
-              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
-            >
-              {(Object.keys(VISIT_PURPOSE_LABELS) as VisitPurpose[]).map((key) => (
-                <option key={key} value={key}>
-                  {VISIT_PURPOSE_LABELS[key]}
-                </option>
-              ))}
-            </select>
-          </div>
-
+        <div className="mt-4 space-y-5">
           <div>
             <label className="block text-sm font-medium text-slate-800">
-              توفر أصناف الشركة لدى العميل
+              ٧- نوع الحركة المالية <span className="text-red-600">*</span>
             </label>
-            <select
-              value={stockAvailability}
-              onChange={(e) => setStockAvailability(e.target.value as StockAvailability)}
-              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
-            >
-              {(Object.keys(STOCK_AVAILABILITY_LABELS) as StockAvailability[]).map((key) => (
-                <option key={key} value={key}>
-                  {STOCK_AVAILABILITY_LABELS[key]}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="sm:col-span-2">
-            <label className="block text-sm font-medium text-slate-800">
-              الأصناف البيطرية المطروحة أو المطلوبة
-            </label>
-            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {VET_PRODUCT_OPTIONS.map((product) => {
-                const checked = selectedProducts.includes(product);
+            <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {FINANCIAL_TYPE_OPTIONS.map((opt) => {
+                const checked = financialTypes.includes(opt.value);
                 return (
                   <button
-                    key={product}
+                    key={opt.value}
                     type="button"
-                    onClick={() => toggleProduct(product)}
-                    className={`flex min-h-[44px] items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-right text-xs font-medium transition-colors ${
+                    role="checkbox"
+                    aria-checked={checked}
+                    onClick={() => toggleFinancialType(opt.value)}
+                    className={`flex min-h-[46px] items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors ${
                       checked
                         ? 'border-teal-700 bg-teal-50 text-teal-900'
                         : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                     }`}
                   >
-                    <span className="leading-snug">{product}</span>
+                    <span>{opt.label}</span>
                     <span
                       className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
                         checked
@@ -461,88 +806,161 @@ export const VisitForm: React.FC<VisitFormProps> = ({
                 );
               })}
             </div>
+          </div>
 
-            <div className="mt-3 flex gap-2">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-sm font-medium text-slate-800">
+                ٨- قيمة الفاتورة
+              </label>
               <input
-                type="text"
-                maxLength={80}
-                value={customProduct}
-                onChange={(e) => setCustomProduct(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    addCustomProduct();
-                  }
-                }}
-                placeholder="إضافة صنف أو دواء محدد بالاسم..."
-                className="min-h-[44px] flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
+                type="number"
+                min={0}
+                max={1000000000}
+                step="any"
+                inputMode="decimal"
+                value={invoiceAmount}
+                onChange={(e) => setInvoiceAmount(e.target.value)}
+                placeholder="0"
+                dir="ltr"
+                className="mt-1.5 min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-right font-mono-tabular text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
               />
-              <button
-                type="button"
-                onClick={addCustomProduct}
-                className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0"
-              >
-                إضافة صنف
-              </button>
             </div>
 
-            {selectedProducts.filter((p) => !VET_PRODUCT_OPTIONS.includes(p)).length > 0 && (
-              <div className="mt-2.5 flex flex-wrap gap-2">
-                {selectedProducts
-                  .filter((p) => !VET_PRODUCT_OPTIONS.includes(p))
-                  .map((custom) => (
+            <div>
+              <label className="block text-sm font-medium text-slate-800">اختيار العملة</label>
+              <div className="mt-1.5 grid grid-cols-2 gap-2">
+                {(['SYP', 'USD'] as InvoiceCurrency[]).map((curr) => {
+                  const active = invoiceCurrency === curr;
+                  return (
                     <button
-                      key={custom}
+                      key={curr}
                       type="button"
-                      onClick={() => toggleProduct(custom)}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-medium text-teal-900"
+                      onClick={() => setInvoiceCurrency(curr)}
+                      className={`min-h-[46px] rounded-xl border px-3 py-2 text-sm font-semibold transition-colors ${
+                        active
+                          ? 'border-teal-700 bg-teal-700 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
                     >
-                      <span>{custom}</span>
-                      <span aria-hidden="true">×</span>
+                      {CURRENCY_LABELS[curr]}
                     </button>
-                  ))}
+                  );
+                })}
               </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 04. ملاحظات فنية أو مالية بالصوت + نص اختياري */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-display text-base font-bold text-slate-900">
+            ملاحظات فنية أو مالية (رسالة صوتية)
+          </h3>
+          <span className="text-xs text-slate-500">تُحفظ مع التقرير دون إنترنت</span>
+        </div>
+
+        <div className="mt-4 space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700">تصنيف الملاحظة الصوتية</label>
+            <div className="mt-2 grid grid-cols-3 gap-2">
+              {(['technical', 'financial', 'both'] as VoiceNoteCategory[]).map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setVoiceCategory(cat)}
+                  className={`min-h-[40px] rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                    voiceCategory === cat
+                      ? 'border-teal-700 bg-teal-50 text-teal-900'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {VOICE_CATEGORY_LABELS[cat]}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+            {!voiceNote ? (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                {!isRecording ? (
+                  <button
+                    type="button"
+                    onClick={startRecording}
+                    className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
+                  >
+                    <Mic className="h-4 w-4" />
+                    <span>بدء تسجيل الملاحظة الصوتية</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={stopRecording}
+                    className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-red-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-red-700"
+                  >
+                    <Square className="h-4 w-4 fill-current" />
+                    <span>إيقاف التسجيل وحفظ الصوت</span>
+                  </button>
+                )}
+
+                <span className="font-mono-tabular text-xs font-semibold text-slate-700">
+                  {isRecording
+                    ? `جاري التسجيل... ${formatSeconds(recordSeconds)} / 01:15`
+                    : 'الحد الأقصى للمقطع ٧٥ ثانية'}
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-teal-800">
+                    تم تسجيل ملاحظة صوتية ({VOICE_CATEGORY_LABELS[voiceCategory]} ·{' '}
+                    <span className="font-mono-tabular">{formatSeconds(voiceNote.durationSec)}</span>
+                    )
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setVoiceNote(null)}
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1 text-xs font-semibold text-red-600 hover:bg-red-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>حذف وإعادة التسجيل</span>
+                  </button>
+                </div>
+                <audio controls src={voiceNote.dataUrl} className="w-full" />
+              </div>
+            )}
+
+            {voiceError && (
+              <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                {voiceError}
+              </p>
             )}
           </div>
 
           <div>
             <label className="block text-sm font-medium text-slate-800">
-              قيمة الطلبية / التحصيل بالليرة السورية (اختياري)
-            </label>
-            <input
-              type="number"
-              min={0}
-              max={1000000000}
-              inputMode="numeric"
-              value={orderValueSyp}
-              onChange={(e) => setOrderValueSyp(e.target.value)}
-              placeholder="0"
-              dir="ltr"
-              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-right font-mono-tabular text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
-            />
-          </div>
-
-          <div className="sm:col-span-2">
-            <label className="block text-sm font-medium text-slate-800">
-              ملاحظات المندوب الميدانية
+              ملاحظات نصية إضافية (اختياري)
             </label>
             <textarea
-              rows={3}
+              rows={2}
               maxLength={1500}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="سجّل احتياجات العميل، المنافسة، أسعار السوق، أو أي ملاحظات فنية..."
+              placeholder="أي تفاصيل نصية مختصرة مرافقة للتسجيل الصوتي..."
               className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
             />
           </div>
         </div>
       </section>
 
-      {/* 04. الصور الميدانية الاختيارية */}
+      {/* 05. الصور الميدانية الاختيارية */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-display text-base font-bold text-slate-900">
-            ٠٤. صور ميدانية اختيارية (حتى ٣ صور)
+            صور ميدانية اختيارية (حتى ٣ صور)
           </h3>
           <span className="text-xs text-slate-500 tabular-nums">{photos.length} / 3</span>
         </div>
@@ -631,7 +1049,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         </div>
       )}
 
-      {/* KoboToolbox-Style Action Footer */}
+      {/* Action Footer */}
       <div className="flex flex-col gap-3 border-t border-slate-200 pt-4 sm:flex-row">
         <button
           type="button"

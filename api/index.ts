@@ -35,9 +35,28 @@ interface NotificationDoc {
   created_at: string;
 }
 
+interface ClientDoc {
+  id: string;
+  repId: string;
+  repName: string;
+  supervisorId: string | null;
+  clientName: string;
+  clientType: 'doctor' | 'breeder' | 'pharmacy';
+  clientPhone: string;
+  governorate: string;
+  area: string;
+  hasGps: boolean;
+  gpsLat: number;
+  gpsLng: number;
+  gpsAccuracy: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface VisitReportDoc {
   id: string;
   clientReportId: string;
+  clientId?: string;
   repId: string;
   repName: string;
   supervisorId: string | null;
@@ -46,6 +65,12 @@ interface VisitReportDoc {
   clientName: string;
   clientType: string;
   clientPhone: string;
+  financialTypes?: ('cash_invoice' | 'credit_invoice' | 'account_invoice')[];
+  invoiceAmount?: number;
+  invoiceCurrency?: 'SYP' | 'USD';
+  hasVoiceNote?: boolean;
+  voiceNoteDurationSec?: number;
+  voiceNoteCategory?: 'technical' | 'financial' | 'both' | '';
   visitPurpose: string;
   products: string[];
   stockAvailability: string;
@@ -219,6 +244,50 @@ function isValidUsername(username: string): boolean {
   return /^[a-z0-9._\u0600-\u06ff-]{3,40}$/.test(username);
 }
 
+function toIsoString(val: unknown, fallback: string): string {
+  if (typeof val === 'string' && val) return val;
+  if (val && typeof (val as { toDate?: () => Date }).toDate === 'function') {
+    return (val as { toDate: () => Date }).toDate().toISOString();
+  }
+  return fallback;
+}
+
+function normalizeUserDoc(docId: string, raw: Record<string, unknown> | undefined): UserDoc {
+  const data = raw || {};
+  const rawRole = data.role;
+  const role: UserRole =
+    rawRole === 'admin' || rawRole === 'supervisor' || rawRole === 'rep' ? rawRole : 'rep';
+  const rawStatus = data.status;
+  const status: AccountStatus =
+    rawStatus === 'pending' ||
+    rawStatus === 'active' ||
+    rawStatus === 'rejected' ||
+    rawStatus === 'suspended'
+      ? rawStatus
+      : data.isActive === true
+      ? 'active'
+      : 'pending';
+  const now = new Date().toISOString();
+  const email = typeof data.email === 'string' ? data.email : '';
+  const fallbackUsername = email.includes('@') ? email.split('@')[0] : docId;
+  return {
+    id: docId,
+    username: String(data.username || fallbackUsername),
+    passwordHash: String(data.passwordHash || ''),
+    fullName: String(data.fullName || 'مستخدم'),
+    phone: String(data.phone || ''),
+    email,
+    governorate: String(data.governorate || 'دمشق'),
+    territory: String(data.territory || ''),
+    role,
+    status,
+    supervisorId:
+      typeof data.supervisorId === 'string' && data.supervisorId ? data.supervisorId : null,
+    createdAt: toIsoString(data.createdAt, now),
+    updatedAt: toIsoString(data.updatedAt, now),
+  };
+}
+
 async function hydrateUser(
   db: Firestore,
   user: UserDoc,
@@ -370,7 +439,7 @@ const requireAuth = asyncHandler(async (req: AuthedRequest, res: Response, next:
     res.status(401).json({ error: 'الحساب غير موجود.' });
     return;
   }
-  req.authUser = snap.data() as UserDoc;
+  req.authUser = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
   next();
 });
 
@@ -574,7 +643,7 @@ app.post(
     const adminsSnap = await db.collection('users').where('role', '==', 'admin').get();
     const roleLabel = requestedRole === 'supervisor' ? 'مشرف مندوبين' : 'مندوب ميداني';
     for (const admDoc of adminsSnap.docs) {
-      const adm = admDoc.data() as UserDoc;
+      const adm = normalizeUserDoc(admDoc.id, admDoc.data() as Record<string, unknown>);
       if (adm.status === 'active') {
         await addNotification(
           db,
@@ -612,9 +681,11 @@ app.post(
       .where('username', '==', username)
       .limit(1)
       .get();
-    const user = snap.empty ? undefined : (snap.docs[0].data() as UserDoc);
+    const user = snap.empty
+      ? undefined
+      : normalizeUserDoc(snap.docs[0].id, snap.docs[0].data() as Record<string, unknown>);
 
-    if (!user || !verifyPassword(password, user.passwordHash)) {
+    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
       res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
       return;
     }
@@ -683,12 +754,15 @@ app.get(
   requireAdmin,
   asyncHandler(async (_req, res) => {
     const db = getDb();
-    const [usersSnap, reportsSnap] = await Promise.all([
+    const [usersSnap, reportsSnap, clientsSnap] = await Promise.all([
       db.collection('users').get(),
       db.collection('visit_reports').get(),
+      db.collection('clients').get(),
     ]);
 
-    const allUsers = usersSnap.docs.map((d) => d.data() as UserDoc);
+    const allUsers = usersSnap.docs.map((d) =>
+      normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
+    );
     const supNameMap = new Map<string, string>();
     for (const u of allUsers) {
       supNameMap.set(u.id, u.fullName);
@@ -699,6 +773,14 @@ app.get(
       const repId = String(rDoc.data()?.repId || '');
       if (repId) {
         reportCounts.set(repId, (reportCounts.get(repId) || 0) + 1);
+      }
+    }
+
+    const clientCounts = new Map<string, number>();
+    for (const cDoc of clientsSnap.docs) {
+      const repId = String(cDoc.data()?.repId || '');
+      if (repId) {
+        clientCounts.set(repId, (clientCounts.get(repId) || 0) + 1);
       }
     }
 
@@ -729,6 +811,7 @@ app.get(
       supervisorName: u.supervisorId ? supNameMap.get(u.supervisorId) || '' : '',
       unreadNotifications: 0,
       reportCount: reportCounts.get(u.id) || 0,
+      clientCount: clientCounts.get(u.id) || 0,
       createdAt: u.createdAt,
       updatedAt: u.updatedAt,
     }));
@@ -829,7 +912,7 @@ app.patch(
       res.status(404).json({ error: 'الحساب المطلوب غير موجود.' });
       return;
     }
-    const target = targetSnap.data() as UserDoc;
+    const target = normalizeUserDoc(targetSnap.id, targetSnap.data() as Record<string, unknown>);
 
     const nextStatus: AccountStatus = ['pending', 'active', 'rejected', 'suspended'].includes(
       req.body?.status
@@ -847,17 +930,17 @@ app.patch(
     const nextGov =
       typeof req.body?.governorate === 'string' && req.body.governorate.trim()
         ? req.body.governorate.trim().slice(0, 40)
-        : target.governorate;
+        : target.governorate || 'دمشق';
     const nextTerritory =
       typeof req.body?.territory === 'string'
         ? req.body.territory.trim().slice(0, 100)
-        : target.territory;
+        : target.territory || '';
     const nextFullName =
       typeof req.body?.fullName === 'string' && req.body.fullName.trim().length >= 2
         ? req.body.fullName.trim().slice(0, 100)
-        : target.fullName;
+        : target.fullName || 'مستخدم';
     const nextPhone =
-      typeof req.body?.phone === 'string' ? req.body.phone.trim().slice(0, 30) : target.phone;
+      typeof req.body?.phone === 'string' ? req.body.phone.trim().slice(0, 30) : target.phone || '';
 
     let nextSupervisorId: string | null = target.supervisorId || null;
     let assignedSupName = '';
@@ -869,7 +952,9 @@ app.patch(
         nextSupervisorId = null;
       } else {
         const supSnap = await db.collection('users').doc(String(rawSup)).get();
-        const supData = supSnap.exists ? (supSnap.data() as UserDoc) : undefined;
+        const supData = supSnap.exists
+          ? normalizeUserDoc(supSnap.id, supSnap.data() as Record<string, unknown>)
+          : undefined;
         if (!supData || supData.role !== 'supervisor') {
           res.status(400).json({ error: 'المشرف المحدد غير صالح.' });
           return;
@@ -881,6 +966,8 @@ app.patch(
 
     const now = new Date().toISOString();
     const updates = {
+      id: target.id,
+      username: target.username,
       fullName: nextFullName,
       phone: nextPhone,
       governorate: nextGov,
@@ -893,22 +980,29 @@ app.patch(
 
     await targetRef.update(updates);
 
-    // If rep was linked to a supervisor, route unassigned/previous reports from this rep
-    if (nextRole === 'rep' && nextSupervisorId && nextSupervisorId !== target.supervisorId) {
-      const repReportsSnap = await db
-        .collection('visit_reports')
-        .where('repId', '==', target.id)
-        .get();
+    // If rep's supervisor changed, sync supervisorId across their reports and clients
+    if (nextRole === 'rep' && nextSupervisorId !== target.supervisorId) {
+      const [repReportsSnap, repClientsSnap] = await Promise.all([
+        db.collection('visit_reports').where('repId', '==', target.id).get(),
+        db.collection('clients').where('repId', '==', target.id).get(),
+      ]);
+
       const batch = db.batch();
-      let hasReportUpdates = false;
+      let hasUpdates = false;
       for (const rDoc of repReportsSnap.docs) {
-        const curSup = rDoc.data()?.supervisorId || '';
-        if (!curSup || curSup === (target.supervisorId || '')) {
+        const curSup = rDoc.data()?.supervisorId || null;
+        if (nextSupervisorId && (!curSup || curSup === (target.supervisorId || null))) {
           batch.update(rDoc.ref, { supervisorId: nextSupervisorId, updatedAt: now });
-          hasReportUpdates = true;
+          hasUpdates = true;
         }
       }
-      if (hasReportUpdates) {
+      for (const cDoc of repClientsSnap.docs) {
+        if ((cDoc.data()?.supervisorId || null) !== nextSupervisorId) {
+          batch.update(cDoc.ref, { supervisorId: nextSupervisorId, updatedAt: now });
+          hasUpdates = true;
+        }
+      }
+      if (hasUpdates) {
         await batch.commit();
       }
     }
@@ -973,14 +1067,16 @@ app.get(
 
     if (me.role === 'admin') {
       const snap = await db.collection('users').get();
-      const allUsers = snap.docs.map((d) => d.data() as UserDoc);
+      const allUsers = snap.docs.map((d) =>
+        normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
+      );
       for (const u of allUsers) supNameMap.set(u.id, u.fullName);
       teamRows = allUsers.filter((u) => u.role === 'rep' || u.role === 'supervisor');
     } else {
       supNameMap.set(me.id, me.fullName);
       const snap = await db.collection('users').where('supervisorId', '==', me.id).get();
       teamRows = snap.docs
-        .map((d) => d.data() as UserDoc)
+        .map((d) => normalizeUserDoc(d.id, d.data() as Record<string, unknown>))
         .filter((u) => u.role === 'rep');
     }
 
@@ -1006,11 +1102,168 @@ app.get(
   })
 );
 
+// --- Clients Directory Endpoints ---
+function mapClientDoc(c: Record<string, unknown>, docId: string, supNameMap: Map<string, string>) {
+  const supervisorId = typeof c.supervisorId === 'string' && c.supervisorId ? c.supervisorId : null;
+  const rawType = String(c.clientType || 'pharmacy');
+  const clientType =
+    rawType === 'doctor' || rawType === 'breeder' || rawType === 'pharmacy'
+      ? rawType
+      : rawType === 'vet_clinic'
+      ? 'doctor'
+      : rawType === 'poultry_farm' || rawType === 'livestock_farm'
+      ? 'breeder'
+      : 'pharmacy';
+
+  return {
+    id: docId,
+    repId: String(c.repId || ''),
+    repName: String(c.repName || ''),
+    supervisorId,
+    supervisorName: supervisorId ? supNameMap.get(supervisorId) || '' : '',
+    clientName: String(c.clientName || ''),
+    clientType,
+    clientPhone: String(c.clientPhone || ''),
+    governorate: String(c.governorate || 'دمشق'),
+    area: String(c.area || ''),
+    hasGps: Boolean(c.hasGps),
+    gpsLat: Number(c.gpsLat) || 0,
+    gpsLng: Number(c.gpsLng) || 0,
+    gpsAccuracy: Number(c.gpsAccuracy) || 0,
+    createdAt: toIsoString(c.createdAt, new Date().toISOString()),
+    updatedAt: toIsoString(c.updatedAt, new Date().toISOString()),
+  };
+}
+
+app.get(
+  '/api/clients',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const scope = req.query.scope === 'mine' ? 'mine' : 'role';
+    const db = getDb();
+
+    const [supSnap, clientsSnap] = await Promise.all([
+      db.collection('users').where('role', '==', 'supervisor').get(),
+      me.role === 'admin' && scope !== 'mine'
+        ? db.collection('clients').get()
+        : me.role === 'supervisor' && scope !== 'mine'
+        ? db.collection('clients').where('supervisorId', '==', me.id).get()
+        : db.collection('clients').where('repId', '==', me.id).get(),
+    ]);
+
+    const supNameMap = new Map<string, string>();
+    for (const sDoc of supSnap.docs) {
+      const sData = normalizeUserDoc(sDoc.id, sDoc.data() as Record<string, unknown>);
+      supNameMap.set(sData.id, sData.fullName);
+    }
+    if (me.role === 'supervisor') {
+      supNameMap.set(me.id, me.fullName);
+    }
+
+    const clients = clientsSnap.docs
+      .map((d) => mapClientDoc(d.data() as Record<string, unknown>, d.id, supNameMap))
+      .sort((a, b) => a.clientName.localeCompare(b.clientName, 'ar'));
+
+    res.json({ clients });
+  })
+);
+
+app.post(
+  '/api/clients/sync',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const db = getDb();
+    const body = req.body || {};
+
+    const clientId =
+      typeof body.id === 'string'
+        ? body.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
+        : '';
+    const clientName =
+      typeof body.clientName === 'string' ? body.clientName.trim().slice(0, 120) : '';
+    const governorate =
+      typeof body.governorate === 'string' && body.governorate.trim()
+        ? body.governorate.trim().slice(0, 40)
+        : me.governorate;
+
+    if (!clientId || clientName.length < 2) {
+      res.status(400).json({ error: 'اسم العميل ومعرّف العميل مطلوبان (حرفان على الأقل).' });
+      return;
+    }
+
+    const validTypes = ['doctor', 'breeder', 'pharmacy'] as const;
+    const clientType = validTypes.includes(body.clientType) ? body.clientType : 'pharmacy';
+    const clientPhone =
+      typeof body.clientPhone === 'string' ? body.clientPhone.trim().slice(0, 30) : '';
+    const area = typeof body.area === 'string' ? body.area.trim().slice(0, 100) : '';
+    const hasGps = Boolean(body.hasGps);
+    const gpsLat = hasGps ? Math.max(-90, Math.min(90, Number(body.gpsLat) || 0)) : 0;
+    const gpsLng = hasGps ? Math.max(-180, Math.min(180, Number(body.gpsLng) || 0)) : 0;
+    const gpsAccuracy = hasGps ? Math.max(0, Math.min(100000, Number(body.gpsAccuracy) || 0)) : 0;
+
+    const assignedSupervisorId = me.role === 'rep' ? me.supervisorId || null : me.id;
+    const now = new Date().toISOString();
+    const createdAt =
+      typeof body.createdAt === 'string' && body.createdAt.length >= 10
+        ? body.createdAt.slice(0, 40)
+        : now;
+
+    const clientRef = db.collection('clients').doc(clientId);
+    const existingSnap = await clientRef.get();
+
+    if (existingSnap.exists) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      if (String(existingData.repId || '') !== me.id) {
+        res.status(403).json({ error: 'لا تملك صلاحية الوصول إلى بيانات هذا العميل.' });
+        return;
+      }
+      // Permanent basic client info is immutable once created
+      res.json({
+        ok: true,
+        alreadyExists: true,
+        client: mapClientDoc(existingData, existingSnap.id, new Map()),
+      });
+      return;
+    }
+
+    const clientDoc: ClientDoc = {
+      id: clientId,
+      repId: me.id,
+      repName: me.fullName,
+      supervisorId: assignedSupervisorId,
+      clientName,
+      clientType,
+      clientPhone,
+      governorate,
+      area,
+      hasGps,
+      gpsLat,
+      gpsLng,
+      gpsAccuracy,
+      createdAt,
+      updatedAt: now,
+    };
+
+    await clientRef.set(clientDoc);
+    res.status(201).json({ ok: true, client: clientDoc });
+  })
+);
+
 // --- Visit Reports Endpoints ---
 function mapReportDoc(r: VisitReportDoc, supNameMap: Map<string, string>) {
+  const invoiceAmount =
+    r.invoiceAmount !== undefined ? Number(r.invoiceAmount) || 0 : Number(r.orderValueSyp) || 0;
+  const invoiceCurrency: 'SYP' | 'USD' = r.invoiceCurrency === 'USD' ? 'USD' : 'SYP';
+  const financialTypes = Array.isArray(r.financialTypes) ? r.financialTypes : [];
+
   return {
     id: r.id,
     clientReportId: r.clientReportId || r.id,
+    clientId: r.clientId || '',
     repId: r.repId,
     repName: r.repName,
     supervisorId: r.supervisorId || null,
@@ -1020,21 +1273,27 @@ function mapReportDoc(r: VisitReportDoc, supNameMap: Map<string, string>) {
     clientName: r.clientName,
     clientType: r.clientType,
     clientPhone: r.clientPhone || '',
-    visitPurpose: r.visitPurpose,
+    financialTypes,
+    invoiceAmount,
+    invoiceCurrency,
+    hasVoiceNote: Boolean(r.hasVoiceNote),
+    voiceNoteDurationSec: Number(r.voiceNoteDurationSec) || 0,
+    voiceNoteCategory: r.voiceNoteCategory || '',
+    visitPurpose: r.visitPurpose || 'order',
     products: Array.isArray(r.products) ? r.products : [],
-    stockAvailability: r.stockAvailability,
-    orderValueSyp: Number(r.orderValueSyp) || 0,
+    stockAvailability: r.stockAvailability || 'full',
+    orderValueSyp: Number(r.orderValueSyp) || (invoiceCurrency === 'SYP' ? invoiceAmount : 0),
     notes: r.notes || '',
     hasGps: Boolean(r.hasGps),
     gpsLat: Number(r.gpsLat) || 0,
     gpsLng: Number(r.gpsLng) || 0,
     gpsAccuracy: Number(r.gpsAccuracy) || 0,
     photoCount: Number(r.photoCount) || 0,
-    visitedAtIso: r.visitedAtIso,
+    visitedAtIso: toIsoString(r.visitedAtIso, new Date().toISOString()),
     reviewStatus: r.reviewStatus || 'pending',
     supervisorNotes: r.supervisorNotes || '',
     reviewedBy: r.reviewedBy || '',
-    reviewedAtIso: r.reviewedAtIso || '',
+    reviewedAtIso: toIsoString(r.reviewedAtIso, ''),
   };
 }
 
@@ -1058,7 +1317,7 @@ app.get(
 
     const supNameMap = new Map<string, string>();
     for (const sDoc of supSnap.docs) {
-      const sData = sDoc.data() as UserDoc;
+      const sData = normalizeUserDoc(sDoc.id, sDoc.data() as Record<string, unknown>);
       supNameMap.set(sData.id, sData.fullName);
     }
     if (me.role === 'supervisor') {
@@ -1101,12 +1360,16 @@ app.post(
     }
 
     const validClientTypes = [
+      'doctor',
+      'breeder',
+      'pharmacy',
       'vet_pharmacy',
       'poultry_farm',
       'livestock_farm',
       'vet_clinic',
       'distributor',
     ];
+    const validFinancialTypes = ['cash_invoice', 'credit_invoice', 'account_invoice'] as const;
     const validPurposes = [
       'promotion',
       'order',
@@ -1116,9 +1379,30 @@ app.post(
     ];
     const validStock = ['full', 'partial', 'out_of_stock'];
 
-    const clientType = validClientTypes.includes(body.clientType)
-      ? body.clientType
-      : 'vet_pharmacy';
+    const clientId =
+      typeof body.clientId === 'string'
+        ? body.clientId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
+        : '';
+    const clientType = validClientTypes.includes(body.clientType) ? body.clientType : 'pharmacy';
+    const financialTypes = Array.isArray(body.financialTypes)
+      ? Array.from(
+          new Set(
+            body.financialTypes.filter((t: unknown) =>
+              (validFinancialTypes as readonly string[]).includes(String(t))
+            )
+          )
+        ) as ('cash_invoice' | 'credit_invoice' | 'account_invoice')[]
+      : [];
+    const invoiceCurrency: 'SYP' | 'USD' = body.invoiceCurrency === 'USD' ? 'USD' : 'SYP';
+    const invoiceAmount = Math.min(
+      1000000000,
+      Math.max(0, Number(body.invoiceAmount ?? body.orderValueSyp) || 0)
+    );
+    const roundedInvoiceAmount =
+      invoiceCurrency === 'USD'
+        ? Math.round(invoiceAmount * 100) / 100
+        : Math.round(invoiceAmount);
+
     const visitPurpose = validPurposes.includes(body.visitPurpose) ? body.visitPurpose : 'order';
     const stockAvailability = validStock.includes(body.stockAvailability)
       ? body.stockAvailability
@@ -1150,10 +1434,37 @@ app.post(
       }
     }
 
-    const orderValueSyp = Math.min(
-      1000000000,
-      Math.max(0, Math.round(Number(body.orderValueSyp) || 0))
-    );
+    const rawVoice = body.voiceNote;
+    let validVoiceNote: {
+      dataUrl: string;
+      mimeType: string;
+      durationSec: number;
+      category: 'technical' | 'financial' | 'both';
+    } | null = null;
+    if (
+      rawVoice &&
+      typeof rawVoice.dataUrl === 'string' &&
+      /^data:audio\/[a-zA-Z0-9.+-]+(?:;[^,]*)?,/.test(rawVoice.dataUrl) &&
+      rawVoice.dataUrl.length <= 480000
+    ) {
+      const cat =
+        rawVoice.category === 'technical' ||
+        rawVoice.category === 'financial' ||
+        rawVoice.category === 'both'
+          ? rawVoice.category
+          : 'both';
+      validVoiceNote = {
+        dataUrl: rawVoice.dataUrl,
+        mimeType:
+          typeof rawVoice.mimeType === 'string'
+            ? rawVoice.mimeType.slice(0, 80)
+            : 'audio/webm',
+        durationSec: Math.max(1, Math.min(180, Math.round(Number(rawVoice.durationSec) || 1))),
+        category: cat,
+      };
+    }
+
+    const orderValueSyp = invoiceCurrency === 'SYP' ? Math.round(roundedInvoiceAmount) : 0;
     const hasGps = Boolean(body.hasGps);
     const gpsLat = hasGps ? Math.max(-90, Math.min(90, Number(body.gpsLat) || 0)) : 0;
     const gpsLng = hasGps ? Math.max(-180, Math.min(180, Number(body.gpsLng) || 0)) : 0;
@@ -1178,6 +1489,7 @@ app.post(
       const reportDoc: VisitReportDoc = {
         id: clientReportId,
         clientReportId,
+        clientId,
         repId: me.id,
         repName: me.fullName,
         supervisorId: assignedSupervisorId,
@@ -1186,6 +1498,12 @@ app.post(
         clientName,
         clientType,
         clientPhone: typeof body.clientPhone === 'string' ? body.clientPhone.trim().slice(0, 30) : '',
+        financialTypes,
+        invoiceAmount: roundedInvoiceAmount,
+        invoiceCurrency,
+        hasVoiceNote: Boolean(validVoiceNote),
+        voiceNoteDurationSec: validVoiceNote ? validVoiceNote.durationSec : 0,
+        voiceNoteCategory: validVoiceNote ? validVoiceNote.category : '',
         visitPurpose,
         products,
         stockAvailability,
@@ -1227,6 +1545,23 @@ app.post(
           repId: me.id,
           dataUrl: photo.dataUrl,
           caption: photo.caption,
+          createdAt: now,
+        });
+      }
+    }
+
+    if (validVoiceNote) {
+      const voiceRef = reportRef.collection('voice_notes').doc('primary');
+      const voiceSnap = await voiceRef.get();
+      if (!voiceSnap.exists) {
+        await voiceRef.set({
+          id: 'primary',
+          reportId: clientReportId,
+          repId: me.id,
+          dataUrl: validVoiceNote.dataUrl,
+          mimeType: validVoiceNote.mimeType,
+          durationSec: validVoiceNote.durationSec,
+          category: validVoiceNote.category,
           createdAt: now,
         });
       }
@@ -1274,6 +1609,56 @@ app.get(
     }));
 
     res.json({ photos });
+  })
+);
+
+app.get(
+  '/api/reports/:id/voice-note',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const reportId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const reportSnap = await db.collection('visit_reports').doc(reportId).get();
+    if (!reportSnap.exists) {
+      res.status(404).json({ error: 'التقرير غير موجود.' });
+      return;
+    }
+    const report = reportSnap.data() as VisitReportDoc;
+
+    const allowed =
+      me.role === 'admin' ||
+      report.repId === me.id ||
+      (me.role === 'supervisor' && report.supervisorId === me.id);
+
+    if (!allowed) {
+      res.status(403).json({ error: 'غير مصرح بالاستماع إلى ملاحظات هذا التقرير.' });
+      return;
+    }
+
+    const voiceSnap = await db
+      .collection('visit_reports')
+      .doc(reportId)
+      .collection('voice_notes')
+      .doc('primary')
+      .get();
+
+    if (!voiceSnap.exists) {
+      res.json({ voiceNote: null });
+      return;
+    }
+
+    const vData = voiceSnap.data() || {};
+    res.json({
+      voiceNote: {
+        dataUrl: String(vData.dataUrl || ''),
+        mimeType: String(vData.mimeType || 'audio/webm'),
+        durationSec: Number(vData.durationSec) || 0,
+        category: String(vData.category || 'both'),
+      },
+    });
   })
 );
 
@@ -1367,10 +1752,16 @@ app.delete(
       return;
     }
 
-    const photosSnap = await reportRef.collection('photos').get();
+    const [photosSnap, voiceSnap] = await Promise.all([
+      reportRef.collection('photos').get(),
+      reportRef.collection('voice_notes').get(),
+    ]);
     const batch = db.batch();
     for (const pDoc of photosSnap.docs) {
       batch.delete(pDoc.ref);
+    }
+    for (const vDoc of voiceSnap.docs) {
+      batch.delete(vDoc.ref);
     }
     batch.delete(reportRef);
     await batch.commit();

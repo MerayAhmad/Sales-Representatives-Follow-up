@@ -9,28 +9,37 @@ import {
   FolderSync,
   Lock,
   MapPin,
+  Mic,
   PlusCircle,
   RefreshCw,
   Trash2,
+  Users,
 } from 'lucide-react';
-import { getAuthToken, loginWithUsername } from '../lib/api';
+import { fetchClients, getAuthToken, loginWithUsername } from '../lib/api';
 import {
+  cacheSyncedClients,
   cacheSyncedReports,
   deleteOutboxReport,
   getCachedSyncedReports,
+  getCombinedRepClients,
+  getOutboxClients,
   getOutboxReports,
   saveOutboxReport,
 } from '../lib/offlineDb';
 import {
   fetchReports,
+  syncAllPendingClients,
   syncAllPendingReports,
   syncSingleOutboxReport,
 } from '../lib/syncService';
+import { RepClientsManager } from './RepClientsManager';
 import { VisitForm } from './VisitForm';
 import {
   CLIENT_TYPE_LABELS,
+  CURRENCY_SHORT_LABELS,
+  FINANCIAL_TYPE_LABELS,
   REVIEW_STATUS_LABELS,
-  VISIT_PURPOSE_LABELS,
+  type ClientRecord,
   type LocalOutboxReport,
   type UserProfile,
   type VisitReport,
@@ -41,11 +50,14 @@ interface RepFieldWorkspaceProps {
   isOnline: boolean;
 }
 
-type RepTab = 'new' | 'outbox' | 'history';
+type RepTab = 'new' | 'clients' | 'outbox' | 'history';
 
 export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOnline }) => {
   const [activeTab, setActiveTab] = useState<RepTab>('new');
   const [outbox, setOutbox] = useState<LocalOutboxReport[]>([]);
+  const [pendingClientsCount, setPendingClientsCount] = useState(0);
+  const [clients, setClients] = useState<(ClientRecord & { isPendingSync?: boolean })[]>([]);
+  const [preselectedClient, setPreselectedClient] = useState<ClientRecord | null>(null);
   const [syncedReports, setSyncedReports] = useState<VisitReport[]>([]);
   const [editingDraft, setEditingDraft] = useState<LocalOutboxReport | null>(null);
   const [formKey, setFormKey] = useState(1);
@@ -56,13 +68,33 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
   const [reauthError, setReauthError] = useState<string | null>(null);
 
   const refreshOutbox = useCallback(async () => {
-    const items = await getOutboxReports(user.uid);
+    const [items, pendingCli] = await Promise.all([
+      getOutboxReports(user.uid),
+      getOutboxClients(user.uid),
+    ]);
     setOutbox(items);
+    setPendingClientsCount(pendingCli.length);
   }, [user.uid]);
+
+  const loadClientsList = useCallback(async () => {
+    const localCombined = await getCombinedRepClients(user.uid);
+    setClients(localCombined);
+
+    if (!isOnline || !getAuthToken()) return;
+    try {
+      const serverClients = await fetchClients('mine');
+      await cacheSyncedClients(serverClients);
+      const refreshed = await getCombinedRepClients(user.uid);
+      setClients(refreshed);
+    } catch {
+      // Keep local/cached clients on transient failure
+    }
+  }, [user.uid, isOnline]);
 
   useEffect(() => {
     refreshOutbox();
-  }, [refreshOutbox]);
+    loadClientsList();
+  }, [refreshOutbox, loadClientsList]);
 
   const loadSyncedHistory = useCallback(async () => {
     const cached = await getCachedSyncedReports(user.uid);
@@ -87,33 +119,36 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
     if (!isOnline || syncingAll || !getAuthToken()) return;
     setSyncingAll(true);
     try {
-      const { synced, failed } = await syncAllPendingReports(user);
-      await refreshOutbox();
-      await loadSyncedHistory();
-      if (synced > 0 && failed === 0) {
+      const cliResult = await syncAllPendingClients(user);
+      const repResult = await syncAllPendingReports(user);
+      await Promise.all([refreshOutbox(), loadClientsList(), loadSyncedHistory()]);
+
+      const totalSynced = cliResult.synced + repResult.synced;
+      const totalFailed = cliResult.failed + repResult.failed;
+      if (totalSynced > 0 && totalFailed === 0) {
         setToastMsg(
           user.supervisorName
-            ? `تمت مزامنة ${synced} تقرير وإرساله إلى مشرفك (${user.supervisorName}).`
-            : `تمت مزامنة ${synced} تقرير بنجاح.`
+            ? `تمت مزامنة البيانات (${repResult.synced} تقرير، ${cliResult.synced} عميل) وإرسالها إلى مشرفك (${user.supervisorName}).`
+            : `تمت مزامنة البيانات بنجاح.`
         );
-      } else if (synced > 0 && failed > 0) {
-        setToastMsg(`تمت مزامنة ${synced} تقرير، وتعذر إرسال ${failed}.`);
+      } else if (totalSynced > 0 && totalFailed > 0) {
+        setToastMsg(`تمت مزامنة ${totalSynced} عنصر، وتعذر إرسال ${totalFailed}.`);
       }
     } finally {
       setSyncingAll(false);
     }
-  }, [isOnline, syncingAll, user, refreshOutbox, loadSyncedHistory]);
+  }, [isOnline, syncingAll, user, refreshOutbox, loadClientsList, loadSyncedHistory]);
 
   useEffect(() => {
     if (isOnline && hasSessionToken) {
-      const hasPending = outbox.some(
+      const hasPendingReports = outbox.some(
         (item) => item.syncState === 'pending_sync' || item.syncState === 'sync_error'
       );
-      if (hasPending) {
+      if (hasPendingReports || pendingClientsCount > 0) {
         handleSyncAll();
       }
     }
-  }, [isOnline, hasSessionToken, outbox, handleSyncAll]);
+  }, [isOnline, hasSessionToken, outbox, pendingClientsCount, handleSyncAll]);
 
   const handleReauthForSync = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -123,13 +158,15 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
       setHasSessionToken(true);
       setReauthPassword('');
       await handleSyncAll();
+      await loadClientsList();
       await loadSyncedHistory();
     } catch (err) {
       setReauthError(err instanceof Error ? err.message : 'كلمة المرور غير صحيحة.');
     }
   };
 
-  const pendingCount = outbox.filter((r) => r.syncState !== 'draft').length;
+  const pendingReportsCount = outbox.filter((r) => r.syncState !== 'draft').length;
+  const totalPendingCount = pendingReportsCount + pendingClientsCount;
   const draftCount = outbox.filter((r) => r.syncState === 'draft').length;
 
   return (
@@ -155,7 +192,7 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
         >
           <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
             <Lock className="h-4 w-4 shrink-0" />
-            <span>أدخل كلمة المرور لتأكيد الجلسة ومزامنة التقارير:</span>
+            <span>أدخل كلمة المرور لتأكيد الجلسة ومزامنة العملاء والتقارير:</span>
           </div>
           <input
             type="password"
@@ -177,7 +214,7 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
 
       {/* Desktop / Tablet Segmented Nav */}
       <div className="mb-6 hidden items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-2 sm:flex">
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 overflow-x-auto">
           <button
             type="button"
             onClick={() => {
@@ -193,6 +230,20 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
             <PlusCircle className="h-4 w-4" />
             <span>نموذج زيارة جديد</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('clients')}
+            className={`inline-flex min-h-[40px] items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'clients'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+          >
+            <Users className="h-4 w-4" />
+            <span>عملائي ({clients.length})</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setActiveTab('outbox')}
@@ -205,6 +256,7 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
             <FolderSync className="h-4 w-4" />
             <span>صندوق الصادر ({outbox.length})</span>
           </button>
+
           <button
             type="button"
             onClick={() => setActiveTab('history')}
@@ -215,11 +267,11 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
             }`}
           >
             <FileText className="h-4 w-4" />
-            <span>تقاريري المرسلة ({syncedReports.length})</span>
+            <span>تقاريري ({syncedReports.length})</span>
           </button>
         </div>
 
-        {pendingCount > 0 && (
+        {totalPendingCount > 0 && (
           <button
             type="button"
             disabled={!isOnline || syncingAll || !hasSessionToken}
@@ -227,7 +279,7 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
             className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
-            <span>مزامنة ({pendingCount})</span>
+            <span>مزامنة ({totalPendingCount})</span>
           </button>
         )}
       </div>
@@ -247,10 +299,16 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
 
       {activeTab === 'new' && (
         <VisitForm
-          key={`${formKey}-${editingDraft?.clientReportId || 'fresh'}`}
+          key={`${formKey}-${editingDraft?.clientReportId || preselectedClient?.id || 'fresh'}`}
           user={user}
           isOnline={isOnline && hasSessionToken}
+          clients={clients}
+          preselectedClient={preselectedClient}
           initialDraft={editingDraft}
+          onClientsChanged={async () => {
+            await refreshOutbox();
+            await loadClientsList();
+          }}
           onCancelEdit={
             editingDraft
               ? () => {
@@ -260,9 +318,9 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
               : undefined
           }
           onSaved={async (outcome, message) => {
-            await refreshOutbox();
-            await loadSyncedHistory();
+            await Promise.all([refreshOutbox(), loadClientsList(), loadSyncedHistory()]);
             setEditingDraft(null);
+            setPreselectedClient(null);
             setFormKey((k) => k + 1);
             setToastMsg(message);
             if (outcome === 'draft' || outcome === 'queued') {
@@ -270,6 +328,24 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
             } else {
               setActiveTab('history');
             }
+          }}
+        />
+      )}
+
+      {activeTab === 'clients' && (
+        <RepClientsManager
+          user={user}
+          isOnline={isOnline && hasSessionToken}
+          clients={clients}
+          onClientsChanged={async () => {
+            await refreshOutbox();
+            await loadClientsList();
+          }}
+          onStartVisitForClient={(client) => {
+            setEditingDraft(null);
+            setPreselectedClient(client);
+            setFormKey((k) => k + 1);
+            setActiveTab('new');
           }}
         />
       )}
@@ -282,17 +358,19 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                 صندوق الصادر والمسودات المحلية
               </h2>
               <p className="mt-1 text-xs text-slate-500 tabular-nums">
-                مسودات: {draftCount} · بانتظار المزامنة: {pendingCount}
+                مسودات: {draftCount} · تقارير بانتظار المزامنة: {pendingReportsCount} · عملاء بانتظار المزامنة: {pendingClientsCount}
               </p>
             </div>
             <button
               type="button"
-              disabled={!isOnline || pendingCount === 0 || syncingAll || !hasSessionToken}
+              disabled={!isOnline || totalPendingCount === 0 || syncingAll || !hasSessionToken}
               onClick={handleSyncAll}
               className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-teal-700 px-5 py-2.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
             >
               <CloudUpload className={`h-4 w-4 ${syncingAll ? 'animate-bounce' : ''}`} />
-              <span>{syncingAll ? 'جاري المزامنة...' : `مزامنة الكل (${pendingCount})`}</span>
+              <span>
+                {syncingAll ? 'جاري المزامنة...' : `مزامنة الكل (${totalPendingCount})`}
+              </span>
             </button>
           </div>
 
@@ -318,6 +396,8 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                     <div>
                       <h3 className="text-base font-bold text-slate-900">{item.clientName}</h3>
                       <p className="mt-1 text-xs text-slate-500">
+                        <span>{CLIENT_TYPE_LABELS[item.clientType]}</span>
+                        <span className="mx-1.5" aria-hidden="true">·</span>
                         <span>{item.governorate}</span>
                         {item.area && (
                           <>
@@ -325,8 +405,6 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                             <span>{item.area}</span>
                           </>
                         )}
-                        <span className="mx-1.5" aria-hidden="true">·</span>
-                        <span>{CLIENT_TYPE_LABELS[item.clientType]}</span>
                         <span className="mx-1.5" aria-hidden="true">·</span>
                         <span className="tabular-nums">
                           {new Date(item.visitedAtIso).toLocaleString('ar-SY')}
@@ -362,8 +440,30 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                     </div>
                   </div>
 
-                  <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-600">
-                    <span>{VISIT_PURPOSE_LABELS[item.visitPurpose]}</span>
+                  <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                    {item.financialTypes.length > 0 && (
+                      <span>
+                        {item.financialTypes.map((ft) => FINANCIAL_TYPE_LABELS[ft]).join(' + ')}
+                      </span>
+                    )}
+                    {item.invoiceAmount > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular font-semibold text-slate-800">
+                          {item.invoiceAmount.toLocaleString('en-US')}{' '}
+                          {CURRENCY_SHORT_LABELS[item.invoiceCurrency]}
+                        </span>
+                      </>
+                    )}
+                    {item.voiceNote && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1 text-teal-700">
+                          <Mic className="h-3.5 w-3.5" />
+                          <span>رسالة صوتية ({item.voiceNote.durationSec}ث)</span>
+                        </span>
+                      </>
+                    )}
                     {item.hasGps && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -394,8 +494,10 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                           await saveOutboxReport(updated);
                           await refreshOutbox();
                           if (isOnline && hasSessionToken) {
+                            await syncAllPendingClients(user);
                             await syncSingleOutboxReport(updated, user);
                             await refreshOutbox();
+                            await loadClientsList();
                             await loadSyncedHistory();
                           }
                         }}
@@ -411,8 +513,10 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                         <button
                           type="button"
                           onClick={async () => {
+                            await syncAllPendingClients(user);
                             const ok = await syncSingleOutboxReport(item, user);
                             await refreshOutbox();
+                            await loadClientsList();
                             await loadSyncedHistory();
                             if (ok) setToastMsg('تم إرسال التقرير إلى مشرفك بنجاح.');
                           }}
@@ -477,79 +581,100 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
             </div>
           ) : (
             <div className="divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200 bg-white">
-              {syncedReports.map((report) => (
-                <div key={report.id} className="p-4 sm:p-5">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <h3 className="text-base font-bold text-slate-900">{report.clientName}</h3>
-                      <p className="mt-1 text-xs text-slate-500">
-                        <span>{report.governorate}</span>
-                        {report.area && (
-                          <>
-                            <span className="mx-1.5" aria-hidden="true">·</span>
-                            <span>{report.area}</span>
-                          </>
+              {syncedReports.map((report) => {
+                const amount = report.invoiceAmount ?? report.orderValueSyp ?? 0;
+                const currency = report.invoiceCurrency || 'SYP';
+                return (
+                  <div key={report.id} className="p-4 sm:p-5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-base font-bold text-slate-900">{report.clientName}</h3>
+                        <p className="mt-1 text-xs text-slate-500">
+                          <span>{CLIENT_TYPE_LABELS[report.clientType]}</span>
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          <span>{report.governorate}</span>
+                          {report.area && (
+                            <>
+                              <span className="mx-1.5" aria-hidden="true">·</span>
+                              <span>{report.area}</span>
+                            </>
+                          )}
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          <span className="tabular-nums">
+                            {new Date(report.visitedAtIso).toLocaleString('ar-SY')}
+                          </span>
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 text-xs font-semibold">
+                        {report.reviewStatus === 'approved' && (
+                          <span className="inline-flex items-center gap-1 text-emerald-700">
+                            <CheckCircle2 className="h-4 w-4" />
+                            <span>{REVIEW_STATUS_LABELS.approved}</span>
+                          </span>
                         )}
-                        <span className="mx-1.5" aria-hidden="true">·</span>
-                        <span>{CLIENT_TYPE_LABELS[report.clientType]}</span>
-                        <span className="mx-1.5" aria-hidden="true">·</span>
-                        <span className="tabular-nums">
-                          {new Date(report.visitedAtIso).toLocaleString('ar-SY')}
-                        </span>
-                      </p>
+                        {report.reviewStatus === 'pending' && (
+                          <span className="inline-flex items-center gap-1 text-amber-700">
+                            <Clock className="h-4 w-4" />
+                            <span>{REVIEW_STATUS_LABELS.pending}</span>
+                          </span>
+                        )}
+                        {report.reviewStatus === 'follow_up' && (
+                          <span className="inline-flex items-center gap-1 text-red-700">
+                            <AlertCircle className="h-4 w-4" />
+                            <span>{REVIEW_STATUS_LABELS.follow_up}</span>
+                          </span>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 text-xs font-semibold">
-                      {report.reviewStatus === 'approved' && (
-                        <span className="inline-flex items-center gap-1 text-emerald-700">
-                          <CheckCircle2 className="h-4 w-4" />
-                          <span>{REVIEW_STATUS_LABELS.approved}</span>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                      {report.financialTypes && report.financialTypes.length > 0 && (
+                        <span>
+                          {report.financialTypes
+                            .map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft)
+                            .join(' + ')}
                         </span>
                       )}
-                      {report.reviewStatus === 'pending' && (
-                        <span className="inline-flex items-center gap-1 text-amber-700">
-                          <Clock className="h-4 w-4" />
-                          <span>{REVIEW_STATUS_LABELS.pending}</span>
-                        </span>
+                      {amount > 0 && (
+                        <>
+                          {report.financialTypes && report.financialTypes.length > 0 && (
+                            <span aria-hidden="true">·</span>
+                          )}
+                          <span className="font-mono-tabular font-semibold text-slate-800">
+                            {amount.toLocaleString('en-US')} {CURRENCY_SHORT_LABELS[currency]}
+                          </span>
+                        </>
                       )}
-                      {report.reviewStatus === 'follow_up' && (
-                        <span className="inline-flex items-center gap-1 text-red-700">
-                          <AlertCircle className="h-4 w-4" />
-                          <span>{REVIEW_STATUS_LABELS.follow_up}</span>
-                        </span>
+                      {report.hasVoiceNote && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-teal-700">
+                            <Mic className="h-3.5 w-3.5" />
+                            <span>ملاحظة صوتية</span>
+                          </span>
+                        </>
+                      )}
+                      {report.hasGps && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-teal-700">
+                            <MapPin className="h-3.5 w-3.5" />
+                            <span>GPS</span>
+                          </span>
+                        </>
                       )}
                     </div>
-                  </div>
 
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs text-slate-600">
-                    <span>{VISIT_PURPOSE_LABELS[report.visitPurpose]}</span>
-                    {report.orderValueSyp > 0 && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-medium text-slate-800 tabular-nums">
-                          {report.orderValueSyp.toLocaleString('ar-SY')} ل.س
-                        </span>
-                      </>
+                    {report.supervisorNotes && (
+                      <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
+                        <span className="font-semibold text-slate-900">ملاحظة المشرف: </span>
+                        <span>{report.supervisorNotes}</span>
+                      </div>
                     )}
-                    {report.hasGps && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1 text-teal-700">
-                          <MapPin className="h-3.5 w-3.5" />
-                          <span>GPS</span>
-                        </span>
-                      </>
-                    )}
                   </div>
-
-                  {report.supervisorNotes && (
-                    <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
-                      <span className="font-semibold text-slate-900">ملاحظة المشرف: </span>
-                      <span>{report.supervisorNotes}</span>
-                    </div>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -560,7 +685,7 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
         aria-label="تنقل المندوب"
         className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-md sm:hidden pb-safe"
       >
-        <div className="grid h-15 grid-cols-3 items-center">
+        <div className="grid h-15 grid-cols-4 items-center">
           <button
             type="button"
             onClick={() => {
@@ -573,6 +698,19 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
           >
             <PlusCircle className="h-5 w-5" />
             <span className="text-[11px] leading-none">زيارة جديدة</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('clients')}
+            className={`flex h-full flex-col items-center justify-center gap-1 ${
+              activeTab === 'clients' ? 'font-semibold text-teal-700' : 'text-slate-500'
+            }`}
+          >
+            <Users className="h-5 w-5" />
+            <span className="text-[11px] leading-none tabular-nums">
+              عملائي ({clients.length})
+            </span>
           </button>
 
           <button

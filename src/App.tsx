@@ -143,7 +143,7 @@ function AppShell() {
         <div className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900">
           <span className="inline-flex items-center gap-1.5">
             <WifiOff className="h-3.5 w-3.5 shrink-0" />
-            <span>وضع العمل دون إنترنت — تُحفظ التقارير محلياً وتُزامن تلقائياً عند توفر الشبكة</span>
+            <span>وضع العمل دون إنترنت — تُحفظ بيانات العملاء والتقارير محلياً وتُزامن تلقائياً عند توفر الشبكة</span>
           </span>
         </div>
       )}

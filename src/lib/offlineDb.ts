@@ -1,10 +1,19 @@
-import type { LocalOutboxReport, UserProfile, VisitPhotoDraft, VisitReport } from '../types/field';
+import type {
+  ClientRecord,
+  LocalOutboxClient,
+  LocalOutboxReport,
+  UserProfile,
+  VisitPhotoDraft,
+  VisitReport,
+} from '../types/field';
 
 const DB_NAME = 'akbaytara_offline_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_OUTBOX = 'outbox';
 const STORE_SESSION = 'session_cache';
 const STORE_REPORTS = 'reports_cache';
+const STORE_CLIENTS_OUTBOX = 'clients_outbox';
+const STORE_CLIENTS_CACHE = 'clients_cache';
 
 function openOfflineDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -19,6 +28,12 @@ function openOfflineDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_REPORTS)) {
         db.createObjectStore(STORE_REPORTS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_CLIENTS_OUTBOX)) {
+        db.createObjectStore(STORE_CLIENTS_OUTBOX, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_CLIENTS_CACHE)) {
+        db.createObjectStore(STORE_CLIENTS_CACHE, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -59,6 +74,101 @@ export async function deleteOutboxReport(clientReportId: string): Promise<void> 
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+export async function saveOutboxClient(client: LocalOutboxClient): Promise<void> {
+  const db = await openOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CLIENTS_OUTBOX, 'readwrite');
+    tx.objectStore(STORE_CLIENTS_OUTBOX).put(client);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getOutboxClients(repId?: string): Promise<LocalOutboxClient[]> {
+  try {
+    const db = await openOfflineDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_CLIENTS_OUTBOX, 'readonly');
+      const req = tx.objectStore(STORE_CLIENTS_OUTBOX).getAll();
+      req.onsuccess = () => {
+        const items = (req.result as LocalOutboxClient[]) || [];
+        const filtered = repId ? items.filter((c) => c.repId === repId) : items;
+        filtered.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        resolve(filtered);
+      };
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteOutboxClient(clientId: string): Promise<void> {
+  const db = await openOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CLIENTS_OUTBOX, 'readwrite');
+    tx.objectStore(STORE_CLIENTS_OUTBOX).delete(clientId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function cacheSyncedClients(clients: ClientRecord[]): Promise<void> {
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_CLIENTS_CACHE, 'readwrite');
+      const store = tx.objectStore(STORE_CLIENTS_CACHE);
+      store.clear();
+      for (const c of clients) {
+        store.put(c);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Non-fatal cache error
+  }
+}
+
+export async function getCachedSyncedClients(repId?: string): Promise<ClientRecord[]> {
+  try {
+    const db = await openOfflineDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_CLIENTS_CACHE, 'readonly');
+      const req = tx.objectStore(STORE_CLIENTS_CACHE).getAll();
+      req.onsuccess = () => {
+        const items = (req.result as ClientRecord[]) || [];
+        const filtered = repId ? items.filter((c) => c.repId === repId) : items;
+        filtered.sort((a, b) => a.clientName.localeCompare(b.clientName, 'ar'));
+        resolve(filtered);
+      };
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function getCombinedRepClients(
+  repId: string
+): Promise<(ClientRecord & { isPendingSync?: boolean })[]> {
+  const [synced, pending] = await Promise.all([
+    getCachedSyncedClients(repId),
+    getOutboxClients(repId),
+  ]);
+  const map = new Map<string, ClientRecord & { isPendingSync?: boolean }>();
+  for (const c of synced) {
+    map.set(c.id, { ...c, isPendingSync: false });
+  }
+  for (const c of pending) {
+    map.set(c.id, { ...c, isPendingSync: true });
+  }
+  return Array.from(map.values()).sort((a, b) =>
+    a.clientName.localeCompare(b.clientName, 'ar')
+  );
 }
 
 export async function cacheUserProfile(profile: UserProfile): Promise<void> {
@@ -140,6 +250,12 @@ export function generateClientReportId(uid: string): string {
   const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'rep';
   const rand = Math.random().toString(36).slice(2, 8);
   return `vr_${safeUid}_${Date.now()}_${rand}`;
+}
+
+export function generateClientRecordId(uid: string): string {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'rep';
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `cli_${safeUid}_${Date.now()}_${rand}`;
 }
 
 export async function compressImageToDataUrl(file: File, caption = ''): Promise<VisitPhotoDraft> {

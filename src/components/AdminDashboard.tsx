@@ -1,27 +1,39 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Building2,
   Check,
   Download,
   FileSpreadsheet,
   LayoutGrid,
   Link2,
+  MapPin,
+  Mic,
+  Search,
   Settings,
   ShieldCheck,
   UserCheck,
   Users,
   X,
 } from 'lucide-react';
-import { fetchAdminUsers, updateAdminProfile, updateAdminUser } from '../lib/api';
+import { fetchAdminUsers, fetchClients, updateAdminProfile, updateAdminUser } from '../lib/api';
 import { cacheUserProfile } from '../lib/offlineDb';
-import { exportReportsToCsv, exportReportsToJson, fetchReports } from '../lib/syncService';
+import {
+  exportClientsToCsv,
+  exportReportsToCsv,
+  exportReportsToJson,
+  fetchReports,
+} from '../lib/syncService';
 import { ReportDetailDrawer } from './ReportDetailDrawer';
 import {
+  ACTIVE_CLIENT_TYPE_OPTIONS,
   CLIENT_TYPE_LABELS,
+  CURRENCY_SHORT_LABELS,
+  FINANCIAL_TYPE_LABELS,
   REVIEW_STATUS_LABELS,
   ROLE_LABELS,
   STATUS_LABELS,
   SYRIAN_GOVERNORATES,
-  VISIT_PURPOSE_LABELS,
+  type ClientRecord,
   type UserProfile,
   type VisitReport,
 } from '../types/field';
@@ -32,7 +44,7 @@ interface AdminDashboardProps {
   onProfileUpdated: (updated: UserProfile) => void;
 }
 
-type AdminSection = 'requests' | 'linking' | 'accounts' | 'reports' | 'profile';
+type AdminSection = 'requests' | 'linking' | 'clients' | 'accounts' | 'reports' | 'profile';
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   user,
@@ -42,10 +54,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [section, setSection] = useState<AdminSection>('requests');
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [reports, setReports] = useState<VisitReport[]>([]);
+  const [clients, setClients] = useState<ClientRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [pendingSupervisorChoice, setPendingSupervisorChoice] = useState<Record<string, string>>({});
   const [selectedReport, setSelectedReport] = useState<VisitReport | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
+
+  // Admin Clients filter state
+  const [clientSearch, setClientSearch] = useState('');
+  const [clientSupFilter, setClientSupFilter] = useState('all');
+  const [clientRepFilter, setClientRepFilter] = useState('all');
+  const [clientTypeFilter, setClientTypeFilter] = useState('all');
+  const [clientGovFilter, setClientGovFilter] = useState('all');
 
   // Admin own profile edit form state
   const [adminForm, setAdminForm] = useState({
@@ -78,9 +100,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!isOnline) return;
     setLoading(true);
     try {
-      const [uList, rList] = await Promise.all([fetchAdminUsers(), fetchReports('role')]);
+      const [uList, rList, cList] = await Promise.all([
+        fetchAdminUsers(),
+        fetchReports('role'),
+        fetchClients('role'),
+      ]);
       setUsers(uList);
       setReports(rList);
+      setClients(cList);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر تحميل بيانات النظام.');
     } finally {
       setLoading(false);
     }
@@ -98,47 +127,114 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     () => users.filter((u) => u.role === 'supervisor' && u.status === 'active'),
     [users]
   );
+  const allSupervisors = useMemo(
+    () => users.filter((u) => u.role === 'supervisor'),
+    [users]
+  );
   const allReps = useMemo(() => users.filter((u) => u.role === 'rep'), [users]);
 
-  const handleApprovePending = async (target: UserProfile) => {
-    const chosenSup =
-      target.role === 'rep' ? pendingSupervisorChoice[target.id] || null : null;
-    await updateAdminUser(target.id, {
-      status: 'active',
-      supervisorId: chosenSup,
+  const filteredClients = useMemo(() => {
+    const q = clientSearch.trim().toLowerCase();
+    return clients.filter((c) => {
+      if (clientSupFilter !== 'all' && (c.supervisorId || 'unassigned') !== clientSupFilter) {
+        return false;
+      }
+      if (clientRepFilter !== 'all' && c.repId !== clientRepFilter) return false;
+      if (clientTypeFilter !== 'all' && c.clientType !== clientTypeFilter) return false;
+      if (clientGovFilter !== 'all' && c.governorate !== clientGovFilter) return false;
+      if (q) {
+        const hay = `${c.clientName} ${c.clientPhone} ${c.repName} ${c.supervisorName || ''} ${c.governorate} ${c.area}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
     });
-    setFeedbackMsg(
-      `تم تفعيل حساب ${target.fullName} وإرسال إشعار الموافقة إليه بنجاح.`
-    );
-    await loadAll();
+  }, [clients, clientSupFilter, clientRepFilter, clientTypeFilter, clientGovFilter, clientSearch]);
+
+  const handleApprovePending = async (target: UserProfile) => {
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(target.id);
+    try {
+      const chosenSup =
+        target.role === 'rep' ? pendingSupervisorChoice[target.id] || null : null;
+      await updateAdminUser(target.id, {
+        status: 'active',
+        supervisorId: chosenSup,
+      });
+      setFeedbackMsg(
+        `تم تفعيل حساب ${target.fullName} وإرسال إشعار الموافقة إليه بنجاح.`
+      );
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر تفعيل الحساب.');
+    } finally {
+      setBusyUserId(null);
+    }
   };
 
   const handleRejectPending = async (target: UserProfile) => {
-    await updateAdminUser(target.id, { status: 'rejected' });
-    setFeedbackMsg(`تم رفض طلب ${target.fullName}.`);
-    await loadAll();
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(target.id);
+    try {
+      await updateAdminUser(target.id, { status: 'rejected' });
+      setFeedbackMsg(`تم رفض طلب ${target.fullName}.`);
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر رفض الطلب.');
+    } finally {
+      setBusyUserId(null);
+    }
   };
 
   const handleLinkSupervisor = async (repId: string, supervisorId: string | null) => {
-    await updateAdminUser(repId, { supervisorId });
-    setFeedbackMsg('تم تحديث ربط المندوب بالمشرف المسؤول بنجاح.');
-    await loadAll();
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(repId);
+    try {
+      await updateAdminUser(repId, { supervisorId });
+      setFeedbackMsg('تم تحديث ربط المندوب بالمشرف المسؤول بنجاح.');
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر تحديث ربط المندوب.');
+    } finally {
+      setBusyUserId(null);
+    }
   };
 
   const handleToggleAccountStatus = async (target: UserProfile) => {
-    const nextStatus = target.status === 'active' ? 'suspended' : 'active';
-    await updateAdminUser(target.id, { status: nextStatus });
-    setFeedbackMsg(
-      nextStatus === 'active'
-        ? `تم تفعيل حساب ${target.fullName}.`
-        : `تم إيقاف حساب ${target.fullName} مؤقتاً.`
-    );
-    await loadAll();
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(target.id);
+    try {
+      const nextStatus = target.status === 'active' ? 'suspended' : 'active';
+      await updateAdminUser(target.id, { status: nextStatus });
+      setFeedbackMsg(
+        nextStatus === 'active'
+          ? `تم تفعيل حساب ${target.fullName}.`
+          : `تم إيقاف حساب ${target.fullName} مؤقتاً.`
+      );
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر تحديث حالة الحساب.');
+    } finally {
+      setBusyUserId(null);
+    }
   };
 
   const handleChangeGovernorate = async (targetId: string, governorate: string) => {
-    await updateAdminUser(targetId, { governorate });
-    await loadAll();
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(targetId);
+    try {
+      await updateAdminUser(targetId, { governorate });
+      setFeedbackMsg('تم تحديث المحافظة بنجاح.');
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر تحديث المحافظة.');
+    } finally {
+      setBusyUserId(null);
+    }
   };
 
   return (
@@ -178,7 +274,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }`}
             >
               <Link2 className="h-4 w-4 shrink-0" />
-              <span>ربط المندوبين بالمشرفين</span>
+              <span>المشرفون والمندوبون</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSection('clients')}
+              className={`flex min-h-[44px] items-center gap-2 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                section === 'clients'
+                  ? 'bg-teal-700 text-white font-semibold'
+                  : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Building2 className="h-4 w-4 shrink-0" />
+              <span>جميع العملاء ({clients.length})</span>
             </button>
 
             <button
@@ -246,10 +355,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             </div>
           )}
+
+          {section === 'clients' && (
+            <div className="mt-4 hidden border-t border-slate-100 pt-4 lg:block px-1">
+              <button
+                type="button"
+                disabled={filteredClients.length === 0}
+                onClick={() => exportClientsToCsv(filteredClients, 'akbaytara_all_clients')}
+                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+              >
+                <FileSpreadsheet className="h-4 w-4" />
+                <span>تصدير العملاء CSV</span>
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 
       <main className="min-w-0 flex-1 space-y-6">
+        {actionError && (
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800">
+            <span>{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="text-red-700 hover:text-red-900"
+            >
+              إغلاق
+            </button>
+          </div>
+        )}
+
         {feedbackMsg && (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50 px-4 py-3 text-xs font-medium text-teal-900">
             <span>{feedbackMsg}</span>
@@ -284,9 +420,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </p>
           </div>
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
-            <p className="text-xs text-slate-500">إجمالي تقارير الشركة</p>
+            <p className="text-xs text-slate-500">إجمالي عملاء الشركة</p>
             <p className="mt-2 font-mono-tabular text-2xl font-bold text-slate-900">
-              {reports.length}
+              {clients.length}
             </p>
           </div>
         </div>
@@ -388,17 +524,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                       <button
                         type="button"
+                        disabled={busyUserId === reqUser.id}
                         onClick={() => handleApprovePending(reqUser)}
-                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800"
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60"
                       >
                         <Check className="h-4 w-4" />
-                        <span>موافقة وتفعيل الحساب</span>
+                        <span>
+                          {busyUserId === reqUser.id ? 'جاري التفعيل...' : 'موافقة وتفعيل الحساب'}
+                        </span>
                       </button>
 
                       <button
                         type="button"
+                        disabled={busyUserId === reqUser.id}
                         onClick={() => handleRejectPending(reqUser)}
-                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-red-200 bg-white px-4 py-2 text-xs font-semibold text-red-600 hover:bg-red-50"
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-red-200 bg-white px-4 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-60"
                       >
                         <X className="h-4 w-4" />
                         <span>رفض الطلب</span>
@@ -411,28 +551,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* 2. Supervisor-Rep Linking */}
+        {/* 2. Supervisors & Assigned Reps Hierarchy */}
         {section === 'linking' && (
           <div className="space-y-6">
             <div>
               <h1 className="font-display text-2xl font-bold text-slate-900">
-                ربط المندوبين بمشرفيهم المسؤولين
+                المشرفون والمندوبون المرتبطون بهم
               </h1>
               <p className="mt-1 text-xs text-slate-500">
-                كل مشرف يرى فقط المندوبين المربوطين به وتصله تقاريرهم الميدانية حصراً
+                عرض كافة مشرفي المندوبين والمندوبين المرتبطين بكل مشرف مع عدد عملاء وتقارير كل مندوب
               </p>
             </div>
 
-            {activeSupervisors.length === 0 ? (
+            {allSupervisors.length === 0 ? (
               <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 text-sm text-amber-900">
-                لا يوجد مشرفو مندوبين مفعّلون بعد. قم بالموافقة على حساب مشرف من تبويب «طلبات التفعيل» أولاً لتتمكن من ربط المندوبين به.
+                لا يوجد مشرفو مندوبين مسجلون بعد.
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {activeSupervisors.map((sup) => {
-                  const assignedReps = allReps.filter(
-                    (r) => r.supervisorId === sup.id && r.status === 'active'
-                  );
+                {allSupervisors.map((sup) => {
+                  const assignedReps = allReps.filter((r) => r.supervisorId === sup.id);
                   return (
                     <div
                       key={sup.id}
@@ -444,7 +582,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {sup.fullName}
                           </h3>
                           <p className="text-xs text-slate-500">
-                            @{sup.username} · {sup.governorate}
+                            @{sup.username} · {sup.governorate} · {STATUS_LABELS[sup.status]}
                           </p>
                         </div>
                         <span className="font-mono-tabular text-xs font-bold text-teal-800">
@@ -456,11 +594,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {assignedReps.length === 0 ? (
                           <p className="text-xs text-slate-400">لم يُربط به مندوبون بعد.</p>
                         ) : (
-                          <ul className="space-y-1.5 text-xs text-slate-700">
+                          <ul className="space-y-2 text-xs text-slate-700">
                             {assignedReps.map((r) => (
-                              <li key={r.id} className="flex items-center justify-between">
-                                <span>{r.fullName}</span>
-                                <span className="text-slate-400">{r.governorate}</span>
+                              <li key={r.id} className="flex items-center justify-between gap-2">
+                                <span className="font-medium text-slate-800">
+                                  {r.fullName} ({r.governorate})
+                                </span>
+                                <span className="font-mono-tabular text-slate-500 shrink-0">
+                                  {r.clientCount || 0} عميل · {r.reportCount || 0} تقرير
+                                </span>
                               </li>
                             ))}
                           </ul>
@@ -492,17 +634,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div>
                         <p className="text-sm font-bold text-slate-900">{rep.fullName}</p>
                         <p className="text-xs text-slate-500">
-                          @{rep.username} · {rep.governorate} · {STATUS_LABELS[rep.status]}
+                          @{rep.username} · {rep.governorate} · {STATUS_LABELS[rep.status]} ·{' '}
+                          <span className="font-mono-tabular">{rep.clientCount || 0} عميل</span>
                         </p>
                       </div>
                       <div className="flex items-center gap-2">
                         <label className="text-xs text-slate-500">المشرف:</label>
                         <select
+                          disabled={busyUserId === rep.id}
                           value={rep.supervisorId || ''}
                           onChange={(e) =>
                             handleLinkSupervisor(rep.id, e.target.value || null)
                           }
-                          className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800 focus:border-teal-700 focus:outline-none"
+                          className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800 focus:border-teal-700 focus:outline-none disabled:opacity-60"
                         >
                           <option value="">غير مربوط بمشرف</option>
                           {activeSupervisors.map((sup) => (
@@ -520,7 +664,162 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* 3. All Accounts */}
+        {/* 3. All Clients Across All Reps & Supervisors */}
+        {section === 'clients' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  جميع عملاء المندوبين ({filteredClients.length})
+                </h1>
+                <p className="mt-1 text-xs text-slate-500">
+                  رؤية شاملة لجميع العملاء المسجلين لدى كل مندوب والمشرف المسؤول عنهم
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={filteredClients.length === 0}
+                onClick={() => exportClientsToCsv(filteredClients, 'akbaytara_all_clients')}
+                className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40 lg:hidden"
+              >
+                <FileSpreadsheet className="h-4 w-4" />
+                <span>تصدير CSV</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 md:grid-cols-2 xl:grid-cols-5">
+              <div className="relative">
+                <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={clientSearch}
+                  onChange={(e) => setClientSearch(e.target.value)}
+                  placeholder="بحث بالاسم، الهاتف، المنطقة..."
+                  className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-3 text-sm focus:border-teal-700 focus:bg-white focus:outline-none"
+                />
+              </div>
+
+              <select
+                value={clientSupFilter}
+                onChange={(e) => setClientSupFilter(e.target.value)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل المشرفين</option>
+                {allSupervisors.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.fullName}
+                  </option>
+                ))}
+                <option value="unassigned">مندوبون غير مربوطين بمشرف</option>
+              </select>
+
+              <select
+                value={clientRepFilter}
+                onChange={(e) => setClientRepFilter(e.target.value)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل المندوبين</option>
+                {allReps.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.fullName}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={clientTypeFilter}
+                onChange={(e) => setClientTypeFilter(e.target.value)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل أنواع العملاء</option>
+                {ACTIVE_CLIENT_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={clientGovFilter}
+                onChange={(e) => setClientGovFilter(e.target.value)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل المحافظات</option>
+                {SYRIAN_GOVERNORATES.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+              {filteredClients.length === 0 ? (
+                <p className="p-8 text-center text-sm text-slate-500">
+                  لا يوجد عملاء مطابقون للتصفية الحالية.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[840px] text-right text-sm">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                      <tr>
+                        <th className="px-4 py-3">اسم العميل</th>
+                        <th className="px-4 py-3">النوع</th>
+                        <th className="px-4 py-3">الهاتف</th>
+                        <th className="px-4 py-3">المحافظة والمنطقة</th>
+                        <th className="px-4 py-3">المندوب</th>
+                        <th className="px-4 py-3">المشرف المسؤول</th>
+                        <th className="px-4 py-3">GPS</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredClients.map((c) => (
+                        <tr key={c.id} className="hover:bg-slate-50">
+                          <td className="px-4 py-3.5 font-semibold text-slate-900">
+                            {c.clientName}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs font-medium text-slate-700">
+                            {CLIENT_TYPE_LABELS[c.clientType] || c.clientType}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-700" dir="ltr">
+                            {c.clientPhone || '—'}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs text-slate-600">
+                            {c.governorate}
+                            {c.area ? ` · ${c.area}` : ''}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs font-medium text-teal-800">
+                            {c.repName}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs text-slate-600">
+                            {c.supervisorName || 'غير مربوط'}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs">
+                            {c.hasGps ? (
+                              <a
+                                href={`https://maps.google.com/?q=${c.gpsLat},${c.gpsLng}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-teal-700 hover:underline"
+                              >
+                                <MapPin className="h-3.5 w-3.5" />
+                                <span>خريطة</span>
+                              </a>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 4. All Accounts */}
         {section === 'accounts' && (
           <div className="space-y-4">
             <div>
@@ -556,10 +855,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span>المشرف: {acc.supervisorName}</span>
                         </>
                       )}
-                      {acc.reportCount !== undefined && acc.role === 'rep' && (
+                      {acc.role === 'rep' && (
                         <>
                           <span className="mx-1.5" aria-hidden="true">·</span>
-                          <span className="font-mono-tabular">{acc.reportCount} تقرير</span>
+                          <span className="font-mono-tabular">{acc.clientCount || 0} عميل</span>
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          <span className="font-mono-tabular">{acc.reportCount || 0} تقرير</span>
                         </>
                       )}
                     </p>
@@ -568,9 +869,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {acc.role !== 'admin' && (
                     <div className="flex flex-wrap items-center gap-2">
                       <select
+                        disabled={busyUserId === acc.id}
                         value={acc.governorate}
                         onChange={(e) => handleChangeGovernorate(acc.id, e.target.value)}
-                        className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-700"
+                        className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-700 disabled:opacity-60"
                       >
                         {SYRIAN_GOVERNORATES.map((g) => (
                           <option key={g} value={g}>
@@ -581,14 +883,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                       <button
                         type="button"
+                        disabled={busyUserId === acc.id}
                         onClick={() => handleToggleAccountStatus(acc)}
-                        className={`min-h-[38px] rounded-xl border px-3.5 py-1.5 text-xs font-semibold ${
+                        className={`min-h-[38px] rounded-xl border px-3.5 py-1.5 text-xs font-semibold disabled:opacity-60 ${
                           acc.status === 'active'
                             ? 'border-red-200 text-red-600 hover:bg-red-50'
                             : 'border-teal-700 bg-teal-700 text-white hover:bg-teal-800'
                         }`}
                       >
-                        {acc.status === 'active' ? 'إيقاف الحساب' : 'تفعيل الحساب'}
+                        {busyUserId === acc.id
+                          ? 'جاري التحديث...'
+                          : acc.status === 'active'
+                          ? 'إيقاف الحساب'
+                          : 'تفعيل الحساب'}
                       </button>
                     </div>
                   )}
@@ -598,7 +905,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* 4. All Company Reports */}
+        {/* 5. All Company Reports */}
         {section === 'reports' && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -628,56 +935,77 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </p>
               ) : (
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[820px] text-right text-sm">
+                  <table className="w-full min-w-[860px] text-right text-sm">
                     <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                       <tr>
                         <th className="px-4 py-3">العميل</th>
                         <th className="px-4 py-3">المندوب</th>
                         <th className="px-4 py-3">المشرف المسؤول</th>
-                        <th className="px-4 py-3">الهدف</th>
-                        <th className="px-4 py-3 text-left">الطلبية (ل.س)</th>
+                        <th className="px-4 py-3">الحركة المالية</th>
+                        <th className="px-4 py-3">المرفقات</th>
+                        <th className="px-4 py-3 text-left">قيمة الفاتورة</th>
                         <th className="px-4 py-3">الحالة</th>
                         <th className="px-4 py-3">التاريخ</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {reports.map((r) => (
-                        <tr
-                          key={r.id}
-                          onClick={() => setSelectedReport(r)}
-                          className="cursor-pointer transition-colors hover:bg-slate-50"
-                        >
-                          <td className="px-4 py-3.5">
-                            <p className="font-semibold text-slate-900">{r.clientName}</p>
-                            <p className="text-xs text-slate-500">
-                              {r.governorate} · {CLIENT_TYPE_LABELS[r.clientType]}
-                            </p>
-                          </td>
-                          <td className="px-4 py-3.5 text-xs font-medium text-slate-800">
-                            {r.repName}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs text-slate-600">
-                            {r.supervisorName || 'غير مربوط'}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs text-slate-700">
-                            {VISIT_PURPOSE_LABELS[r.visitPurpose]}
-                          </td>
-                          <td
-                            className="px-4 py-3.5 text-left font-mono-tabular text-xs font-semibold text-slate-900"
-                            dir="ltr"
+                      {reports.map((r) => {
+                        const amount = r.invoiceAmount ?? r.orderValueSyp ?? 0;
+                        const currency = r.invoiceCurrency || 'SYP';
+                        return (
+                          <tr
+                            key={r.id}
+                            onClick={() => setSelectedReport(r)}
+                            className="cursor-pointer transition-colors hover:bg-slate-50"
                           >
-                            {r.orderValueSyp > 0
-                              ? r.orderValueSyp.toLocaleString('en-US')
-                              : '—'}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs font-semibold text-slate-700">
-                            {REVIEW_STATUS_LABELS[r.reviewStatus]}
-                          </td>
-                          <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-500">
-                            {new Date(r.visitedAtIso).toLocaleDateString('ar-SY')}
-                          </td>
-                        </tr>
-                      ))}
+                            <td className="px-4 py-3.5">
+                              <p className="font-semibold text-slate-900">{r.clientName}</p>
+                              <p className="text-xs text-slate-500">
+                                {CLIENT_TYPE_LABELS[r.clientType] || r.clientType} · {r.governorate}
+                              </p>
+                            </td>
+                            <td className="px-4 py-3.5 text-xs font-medium text-slate-800">
+                              {r.repName}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs text-slate-600">
+                              {r.supervisorName || 'غير مربوط'}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs text-slate-700">
+                              {r.financialTypes && r.financialTypes.length > 0
+                                ? r.financialTypes
+                                    .map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft)
+                                    .join(' + ')
+                                : '—'}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs text-slate-600">
+                              <div className="flex items-center gap-2">
+                                {r.hasVoiceNote && (
+                                  <span className="inline-flex items-center gap-0.5 text-teal-700 font-medium">
+                                    <Mic className="h-3.5 w-3.5" />
+                                    <span>صوت</span>
+                                  </span>
+                                )}
+                                {r.photoCount > 0 && <span>{r.photoCount} صور</span>}
+                                {!r.hasVoiceNote && r.photoCount === 0 && <span>—</span>}
+                              </div>
+                            </td>
+                            <td
+                              className="px-4 py-3.5 text-left font-mono-tabular text-xs font-semibold text-slate-900"
+                              dir="ltr"
+                            >
+                              {amount > 0
+                                ? `${amount.toLocaleString('en-US')} ${CURRENCY_SHORT_LABELS[currency]}`
+                                : '—'}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs font-semibold text-slate-700">
+                              {REVIEW_STATUS_LABELS[r.reviewStatus]}
+                            </td>
+                            <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-500">
+                              {new Date(r.visitedAtIso).toLocaleDateString('ar-SY')}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -686,7 +1014,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* 5. System Admin Own Account Settings */}
+        {/* 6. System Admin Own Account Settings */}
         {section === 'profile' && (
           <div className="space-y-6">
             <div>

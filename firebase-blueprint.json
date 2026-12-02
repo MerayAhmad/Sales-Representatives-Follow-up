@@ -74,6 +74,75 @@
       },
       "required": ["id", "username", "passwordHash", "fullName", "governorate", "role", "status", "createdAt", "updatedAt"]
     },
+    "ClientProfile": {
+      "title": "ClientProfile",
+      "description": "Permanent basic customer profile created by a field rep and scoped by rep and supervisor.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "repId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "repName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "supervisorId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "clientType": {
+          "type": "string",
+          "enum": ["doctor", "breeder", "pharmacy"]
+        },
+        "clientPhone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "governorate": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "area": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "hasGps": {
+          "type": "boolean"
+        },
+        "gpsLat": {
+          "type": "number"
+        },
+        "gpsLng": {
+          "type": "number"
+        },
+        "gpsAccuracy": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "repId", "repName", "clientName", "clientType", "governorate", "hasGps", "createdAt", "updatedAt"]
+    },
     "AppNotification": {
       "title": "AppNotification",
       "description": "In-app notification for approvals, assignments, and visit report reviews.",
@@ -113,7 +182,7 @@
     },
     "VisitReport": {
       "title": "VisitReport",
-      "description": "KoboToolbox-style veterinary field visit report collected by a field representative.",
+      "description": "Field visit report collected by a field representative with financial transaction types, currency, GPS, photos, and voice notes.",
       "type": "object",
       "properties": {
         "id": {
@@ -125,6 +194,10 @@
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientId": {
+          "type": "string",
+          "maxLength": 128
         },
         "repId": {
           "type": "string",
@@ -156,23 +229,32 @@
         },
         "clientType": {
           "type": "string",
-          "enum": ["vet_pharmacy", "poultry_farm", "livestock_farm", "vet_clinic", "distributor"]
+          "enum": ["doctor", "breeder", "pharmacy", "vet_pharmacy", "poultry_farm", "livestock_farm", "vet_clinic", "distributor"]
         },
         "clientPhone": {
           "type": "string",
           "maxLength": 30
         },
-        "visitPurpose": {
-          "type": "string",
-          "enum": ["promotion", "order", "inventory_check", "collection", "technical_support"]
-        },
-        "products": {
+        "financialTypes": {
           "type": "array",
-          "description": "Selected veterinary product categories or SKUs"
+          "description": "Selected financial transaction types (cash_invoice, credit_invoice, account_invoice)"
         },
-        "stockAvailability": {
+        "invoiceAmount": {
+          "type": "number"
+        },
+        "invoiceCurrency": {
           "type": "string",
-          "enum": ["full", "partial", "out_of_stock"]
+          "enum": ["SYP", "USD"]
+        },
+        "hasVoiceNote": {
+          "type": "boolean"
+        },
+        "voiceNoteDurationSec": {
+          "type": "number"
+        },
+        "voiceNoteCategory": {
+          "type": "string",
+          "enum": ["technical", "financial", "both", ""]
         },
         "orderValueSyp": {
           "type": "number"
@@ -233,10 +315,10 @@
         "governorate",
         "clientName",
         "clientType",
-        "visitPurpose",
-        "products",
-        "stockAvailability",
-        "orderValueSyp",
+        "financialTypes",
+        "invoiceAmount",
+        "invoiceCurrency",
+        "hasVoiceNote",
         "hasGps",
         "photoCount",
         "visitedAtIso",
@@ -279,12 +361,55 @@
         }
       },
       "required": ["id", "reportId", "repId", "dataUrl", "caption", "createdAt"]
+    },
+    "VisitVoiceNote": {
+      "title": "VisitVoiceNote",
+      "description": "Recorded technical or financial audio note attached to a visit report.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reportId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "repId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "dataUrl": {
+          "type": "string",
+          "maxLength": 450000
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["technical", "financial", "both"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "reportId", "repId", "dataUrl", "mimeType", "durationSec", "category", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "User accounts managed via server-side RBAC for admins, supervisors, and field reps."
+    },
+    "/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/ClientProfile" },
+      "description": "Permanent client directory created by field reps, scoped by rep and supervisor."
     },
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/AppNotification" },
@@ -297,6 +422,10 @@
     "/visit_reports/{reportId}/photos/{photoId}": {
       "schema": { "$ref": "#/entities/VisitPhoto" },
       "description": "Compressed field photos attached to a specific visit report."
+    },
+    "/visit_reports/{reportId}/voice_notes/{voiceId}": {
+      "schema": { "$ref": "#/entities/VisitVoiceNote" },
+      "description": "Audio voice note recorded by field rep for technical or financial details."
     }
   }
 }

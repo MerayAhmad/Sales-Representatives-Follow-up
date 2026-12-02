@@ -1,4 +1,4 @@
-import type { AppNotification, UserProfile } from '../types/field';
+import type { AppNotification, ClientRecord, UserProfile } from '../types/field';
 
 // Session Bearer token held strictly in JS memory (never in localStorage or sessionStorage)
 let inMemoryToken: string | null = null;
@@ -30,6 +30,7 @@ export function normalizeServerUser(raw: Record<string, unknown>): UserProfile {
     supervisorName: String(raw.supervisorName || ''),
     unreadNotifications: Number(raw.unreadNotifications || 0),
     reportCount: raw.reportCount !== undefined ? Number(raw.reportCount) : undefined,
+    clientCount: raw.clientCount !== undefined ? Number(raw.clientCount) : undefined,
     createdAt: raw.createdAt ? String(raw.createdAt) : undefined,
     updatedAt: raw.updatedAt ? String(raw.updatedAt) : undefined,
   };
@@ -194,6 +195,31 @@ export async function updateAdminUser(
 export async function fetchSupervisorTeam(): Promise<UserProfile[]> {
   const data = await apiFetch<{ team: Record<string, unknown>[] }>('/api/supervisor/team');
   return (data.team || []).map(normalizeServerUser);
+}
+
+export async function fetchClients(scope: 'role' | 'mine' = 'role'): Promise<ClientRecord[]> {
+  const data = await apiFetch<{ clients: ClientRecord[] }>(`/api/clients?scope=${scope}`);
+  return data.clients || [];
+}
+
+export async function syncClientRecord(payload: {
+  id: string;
+  clientName: string;
+  clientType: string;
+  clientPhone: string;
+  governorate: string;
+  area: string;
+  hasGps: boolean;
+  gpsLat: number;
+  gpsLng: number;
+  gpsAccuracy: number;
+  createdAt?: string;
+}): Promise<ClientRecord> {
+  const data = await apiFetch<{ client: ClientRecord }>('/api/clients/sync', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return data.client;
 }
 
 export async function updateAdminProfile(payload: {
