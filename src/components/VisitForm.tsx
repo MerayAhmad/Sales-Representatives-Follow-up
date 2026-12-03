@@ -293,7 +293,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
       const preferredMime = pickSupportedAudioMime();
       const recorder = new MediaRecorder(stream, {
         ...(preferredMime ? { mimeType: preferredMime } : {}),
-        audioBitsPerSecond: 24000,
+        audioBitsPerSecond: 16000,
       });
 
       audioChunksRef.current = [];
@@ -320,9 +320,9 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         const reader = new FileReader();
         reader.onloadend = () => {
           const dataUrl = String(reader.result || '');
-          if (dataUrl.length > 470000) {
+          if (dataUrl.length > 890000) {
             setVoiceError(
-              'التسجيل الصوتي طويل جداً للحفظ السريع. يرجى تسجيل رسالة أقصر (حتى ٦٠ ثانية).'
+              'حجم التسجيل الصوتي تجاوز الحد المسموح للحفظ، يرجى تسجيل رسالة أقصر (حتى ٥ دقائق).'
             );
             return;
           }
@@ -344,7 +344,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
       recordTimerRef.current = window.setInterval(() => {
         elapsed += 1;
         setRecordSeconds(elapsed);
-        if (elapsed >= 75) {
+        if (elapsed >= 300) {
           stopRecording();
         }
       }, 1000);
@@ -908,8 +908,8 @@ export const VisitForm: React.FC<VisitFormProps> = ({
 
                 <span className="font-mono-tabular text-xs font-semibold text-slate-700">
                   {isRecording
-                    ? `جاري التسجيل... ${formatSeconds(recordSeconds)} / 01:15`
-                    : 'الحد الأقصى للمقطع ٧٥ ثانية'}
+                    ? `جاري التسجيل... ${formatSeconds(recordSeconds)} / 05:00`
+                    : 'الحد الأقصى للمقطع ٥ دقائق'}
                 </span>
               </div>
             ) : (

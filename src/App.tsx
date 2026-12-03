@@ -9,7 +9,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { RepFieldWorkspace } from './components/RepFieldWorkspace';
 import { SupervisorDashboard } from './components/SupervisorDashboard';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { fetchCurrentUser, getAuthToken, setAuthToken } from './lib/api';
+import { fetchCurrentUser, getAuthToken, setAuthToken, setUnauthorizedHandler } from './lib/api';
 import {
   cacheUserProfile,
   clearCachedUserProfile,
@@ -22,8 +22,21 @@ function AppShell() {
   const [ready, setReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [approvalBanner, setApprovalBanner] = useState<string | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [adminViewMode, setAdminViewMode] = useState<'admin' | 'supervisor' | 'rep'>('admin');
   const [supViewMode, setSupViewMode] = useState<'supervisor' | 'rep'>('supervisor');
+
+  useEffect(() => {
+    setUnauthorizedHandler((msg) => {
+      setSessionNotice(msg);
+      setProfile(null);
+      setApprovalBanner(null);
+      void clearCachedUserProfile();
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -79,7 +92,9 @@ function AppShell() {
     return (
       <AuthGate
         isOnline={isOnline}
+        initialNotice={sessionNotice}
         onAuthenticated={(user) => {
+          setSessionNotice(null);
           setProfile(user);
           if (user.role === 'admin') setAdminViewMode('admin');
           if (user.role === 'supervisor') setSupViewMode('supervisor');

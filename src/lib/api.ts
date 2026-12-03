@@ -2,6 +2,7 @@ import type { AppNotification, ClientRecord, UserProfile } from '../types/field'
 
 // Session Bearer token held strictly in JS memory (never in localStorage or sessionStorage)
 let inMemoryToken: string | null = null;
+let unauthorizedHandler: ((message: string) => void) | null = null;
 
 export function setAuthToken(token: string | null) {
   inMemoryToken = token;
@@ -9,6 +10,10 @@ export function setAuthToken(token: string | null) {
 
 export function getAuthToken(): string | null {
   return inMemoryToken;
+}
+
+export function setUnauthorizedHandler(handler: ((message: string) => void) | null) {
+  unauthorizedHandler = handler;
 }
 
 export function normalizeServerUser(raw: Record<string, unknown>): UserProfile {
@@ -81,10 +86,20 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
         : res.status >= 500
         ? `حدث خطأ مؤقت في الخادم (${res.status})، يرجى المحاولة مرة أخرى.`
         : `تعذر تنفيذ الطلب (${res.status}).`;
-    throw new ApiError(
-      res.status,
-      typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error : fallbackMsg
-    );
+    const msg =
+      typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error : fallbackMsg;
+
+    const isPublicAuthRoute =
+      url.startsWith('/api/auth/login') ||
+      url.startsWith('/api/auth/register') ||
+      url.startsWith('/api/auth/bootstrap-admin') ||
+      url.startsWith('/api/auth/bootstrap-status');
+    if (res.status === 401 && inMemoryToken && !isPublicAuthRoute) {
+      inMemoryToken = null;
+      unauthorizedHandler?.(msg);
+    }
+
+    throw new ApiError(res.status, msg);
   }
 
   return parsed as T;

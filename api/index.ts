@@ -99,8 +99,45 @@ interface FirebaseAppletConfig {
   firestoreDatabaseId?: string;
 }
 
-// Ephemeral in-memory fallback signing key if SESSION_SECRET is unset (never hardcoded)
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// Cached signing secret for local/ADC fallback; Vercel derives deterministically from server-only service account JSON
+let cachedSessionSecret: string | null = null;
+let sessionSecretPromise: Promise<string> | null = null;
+
+async function getSessionSecret(db: Firestore): Promise<string> {
+  const envSecret = (process.env.SESSION_SECRET || '').trim();
+  if (envSecret) return envSecret;
+
+  const rawSa = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (rawSa) {
+    return crypto
+      .createHash('sha256')
+      .update(`akbaytara-session-v1:${rawSa}`)
+      .digest('hex');
+  }
+
+  if (cachedSessionSecret) return cachedSessionSecret;
+  if (!sessionSecretPromise) {
+    sessionSecretPromise = (async () => {
+      const cfgRef = db.collection('_server_config').doc('session_signing');
+      const secret = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(cfgRef);
+        const existing = snap.exists ? String(snap.data()?.secret || '').trim() : '';
+        if (existing) return existing;
+        const generated = crypto.randomBytes(32).toString('hex');
+        tx.set(cfgRef, {
+          secret: generated,
+          createdAt: new Date().toISOString(),
+        });
+        return generated;
+      });
+      cachedSessionSecret = secret;
+      return secret;
+    })().finally(() => {
+      sessionSecretPromise = null;
+    });
+  }
+  return sessionSecretPromise;
+}
 
 function loadFirebaseAppletConfig(): FirebaseAppletConfig {
   const candidates = [
@@ -193,7 +230,8 @@ function verifyPassword(password: string, stored: string): boolean {
   }
 }
 
-function signToken(userId: string): string {
+async function signToken(db: Firestore, userId: string): Promise<string> {
+  const secret = await getSessionSecret(db);
   const payload = Buffer.from(
     JSON.stringify({
       sub: userId,
@@ -202,19 +240,20 @@ function signToken(userId: string): string {
     }),
     'utf8'
   ).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-function verifyToken(token: string): { sub: string } | null {
+async function verifyToken(db: Firestore, token: string): Promise<{ sub: string } | null> {
   const dotIdx = token.indexOf('.');
   if (dotIdx <= 0) return null;
   const payload = token.slice(0, dotIdx);
   const sig = token.slice(dotIdx + 1);
   if (!payload || !sig) return null;
 
+  const secret = await getSessionSecret(db);
   const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', secret)
     .update(payload)
     .digest('base64url');
   const sigBuf = Buffer.from(sig, 'utf8');
@@ -428,12 +467,12 @@ const requireAuth = asyncHandler(async (req: AuthedRequest, res: Response, next:
     return;
   }
   const token = authHeader.slice(7).trim();
-  const decoded = verifyToken(token);
+  const db = getDb();
+  const decoded = await verifyToken(db, token);
   if (!decoded) {
     res.status(401).json({ error: 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول.' });
     return;
   }
-  const db = getDb();
   const snap = await db.collection('users').doc(decoded.sub).get();
   if (!snap.exists) {
     res.status(401).json({ error: 'الحساب غير موجود.' });
@@ -464,7 +503,7 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
 }
 
 const app = express();
-app.use(express.json({ limit: '3mb' }));
+app.use(express.json({ limit: '4mb' }));
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, storage: 'firestore' });
@@ -561,7 +600,7 @@ app.post(
     }
 
     res.status(201).json({
-      token: signToken(id),
+      token: await signToken(db, id),
       user: await hydrateUser(db, newAdmin, undefined, 0),
     });
   })
@@ -656,7 +695,7 @@ app.post(
     }
 
     res.status(201).json({
-      token: signToken(id),
+      token: await signToken(db, id),
       user: await hydrateUser(db, newUser, undefined, 0),
     });
   })
@@ -691,7 +730,7 @@ app.post(
     }
 
     res.json({
-      token: signToken(user.id),
+      token: await signToken(db, user.id),
       user: await hydrateUser(db, user),
     });
   })
@@ -1445,7 +1484,7 @@ app.post(
       rawVoice &&
       typeof rawVoice.dataUrl === 'string' &&
       /^data:audio\/[a-zA-Z0-9.+-]+(?:;[^,]*)?,/.test(rawVoice.dataUrl) &&
-      rawVoice.dataUrl.length <= 480000
+      rawVoice.dataUrl.length <= 900000
     ) {
       const cat =
         rawVoice.category === 'technical' ||
@@ -1459,7 +1498,7 @@ app.post(
           typeof rawVoice.mimeType === 'string'
             ? rawVoice.mimeType.slice(0, 80)
             : 'audio/webm',
-        durationSec: Math.max(1, Math.min(180, Math.round(Number(rawVoice.durationSec) || 1))),
+        durationSec: Math.max(1, Math.min(360, Math.round(Number(rawVoice.durationSec) || 1))),
         category: cat,
       };
     }

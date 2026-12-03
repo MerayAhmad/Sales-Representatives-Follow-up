@@ -381,7 +381,7 @@
         },
         "dataUrl": {
           "type": "string",
-          "maxLength": 450000
+          "maxLength": 900000
         },
         "mimeType": {
           "type": "string",

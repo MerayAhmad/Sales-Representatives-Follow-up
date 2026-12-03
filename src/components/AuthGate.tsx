@@ -12,12 +12,13 @@ import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthGateProps {
   isOnline: boolean;
+  initialNotice?: string | null;
   onAuthenticated: (user: UserProfile) => void;
 }
 
 type AuthTab = 'login' | 'register' | 'bootstrap';
 
-export const AuthGate: React.FC<AuthGateProps> = ({ isOnline, onAuthenticated }) => {
+export const AuthGate: React.FC<AuthGateProps> = ({ isOnline, initialNotice, onAuthenticated }) => {
   const [tab, setTab] = useState<AuthTab>('login');
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
 
@@ -42,7 +43,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({ isOnline, onAuthenticated })
   const [admPhone, setAdmPhone] = useState('');
 
   const [loading, setLoading] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(initialNotice || null);
+
+  useEffect(() => {
+    if (initialNotice) {
+      setErrorMsg(initialNotice);
+    }
+  }, [initialNotice]);
 
   useEffect(() => {
     if (!isOnline) return;
