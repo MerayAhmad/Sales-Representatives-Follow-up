@@ -1,6 +1,7 @@
-import type { AppNotification, ClientRecord, UserProfile } from '../types/field';
+import type { AppNotification, ClientRecord, UserProfile, VisitReport } from '../types/field';
 
 // Session Bearer token held strictly in JS memory (never in localStorage or sessionStorage)
+// Persistent login across app closes relies on the server-set HttpOnly session cookie.
 let inMemoryToken: string | null = null;
 let unauthorizedHandler: ((message: string) => void) | null = null;
 
@@ -33,6 +34,8 @@ export function normalizeServerUser(raw: Record<string, unknown>): UserProfile {
     isActive: status === 'active',
     supervisorId: raw.supervisorId ? String(raw.supervisorId) : null,
     supervisorName: String(raw.supervisorName || ''),
+    accountantId: raw.accountantId ? String(raw.accountantId) : null,
+    accountantName: String(raw.accountantName || ''),
     unreadNotifications: Number(raw.unreadNotifications || 0),
     reportCount: raw.reportCount !== undefined ? Number(raw.reportCount) : undefined,
     clientCount: raw.clientCount !== undefined ? Number(raw.clientCount) : undefined,
@@ -54,16 +57,17 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+  headers.set('X-Requested-With', 'akbaytara-spa');
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
 
   let res: Response;
   try {
-    res = await fetch(url, { ...options, headers });
+    res = await fetch(url, { ...options, headers, credentials: 'include' });
     if (res.status === 502 || res.status === 503 || res.status === 504) {
       await new Promise((r) => setTimeout(r, 700));
-      res = await fetch(url, { ...options, headers });
+      res = await fetch(url, { ...options, headers, credentials: 'include' });
     }
   } catch {
     throw new ApiError(0, 'تعذر الاتصال بالخادم، يرجى التحقق من اتصال الإنترنت والمحاولة مجدداً.');
@@ -93,7 +97,8 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
       url.startsWith('/api/auth/login') ||
       url.startsWith('/api/auth/register') ||
       url.startsWith('/api/auth/bootstrap-admin') ||
-      url.startsWith('/api/auth/bootstrap-status');
+      url.startsWith('/api/auth/bootstrap-status') ||
+      url.startsWith('/api/auth/logout');
     if (res.status === 401 && inMemoryToken && !isPublicAuthRoute) {
       inMemoryToken = null;
       unauthorizedHandler?.(msg);
@@ -138,7 +143,7 @@ export async function registerUserAccount(payload: {
   territory?: string;
   phone?: string;
   email?: string;
-  role: 'rep' | 'supervisor';
+  role: 'rep' | 'supervisor' | 'accountant';
 }): Promise<{ token: string; user: UserProfile }> {
   const data = await apiFetch<{ token: string; user: Record<string, unknown> }>(
     '/api/auth/register',
@@ -166,8 +171,21 @@ export async function loginWithUsername(payload: {
   return { token: data.token, user: normalizeServerUser(data.user) };
 }
 
+export async function logoutSession(): Promise<void> {
+  try {
+    await apiFetch('/api/auth/logout', { method: 'POST' });
+  } catch {
+    // Best-effort clear even if offline
+  } finally {
+    setAuthToken(null);
+  }
+}
+
 export async function fetchCurrentUser(): Promise<UserProfile> {
-  const data = await apiFetch<{ user: Record<string, unknown> }>('/api/auth/me');
+  const data = await apiFetch<{ token?: string; user: Record<string, unknown> }>('/api/auth/me');
+  if (typeof data.token === 'string' && data.token) {
+    setAuthToken(data.token);
+  }
   return normalizeServerUser(data.user);
 }
 
@@ -176,8 +194,21 @@ export async function fetchNotifications(): Promise<AppNotification[]> {
   return data.notifications || [];
 }
 
+export async function markNotificationRead(notificationId: string): Promise<void> {
+  await apiFetch(`/api/notifications/${encodeURIComponent(notificationId)}/read`, {
+    method: 'POST',
+  });
+}
+
 export async function markAllNotificationsRead(): Promise<void> {
   await apiFetch('/api/notifications/read-all', { method: 'POST' });
+}
+
+export async function fetchReportById(reportId: string): Promise<VisitReport> {
+  const data = await apiFetch<{ report: VisitReport }>(
+    `/api/reports/${encodeURIComponent(reportId)}`
+  );
+  return data.report;
 }
 
 export async function fetchAdminUsers(): Promise<UserProfile[]> {
@@ -189,8 +220,9 @@ export async function updateAdminUser(
   userId: string,
   updates: {
     status?: UserProfile['status'];
-    role?: 'rep' | 'supervisor';
+    role?: 'rep' | 'supervisor' | 'accountant';
     supervisorId?: string | null;
+    accountantId?: string | null;
     governorate?: string;
     territory?: string;
     fullName?: string;

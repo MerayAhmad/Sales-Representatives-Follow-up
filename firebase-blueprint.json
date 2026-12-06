@@ -50,7 +50,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["admin", "supervisor", "rep"],
+          "enum": ["admin", "supervisor", "accountant", "rep"],
           "description": "Access control role"
         },
         "status": {
@@ -61,6 +61,11 @@
         "supervisorId": {
           "type": "string",
           "description": "Assigned supervisor user ID for field reps",
+          "maxLength": 128
+        },
+        "accountantId": {
+          "type": "string",
+          "description": "Assigned accountant user ID for field reps",
           "maxLength": 128
         },
         "createdAt": {
@@ -76,7 +81,7 @@
     },
     "ClientProfile": {
       "title": "ClientProfile",
-      "description": "Permanent basic customer profile created by a field rep and scoped by rep and supervisor.",
+      "description": "Permanent basic customer profile created by a field rep and scoped by rep, supervisor, and accountant.",
       "type": "object",
       "properties": {
         "id": {
@@ -95,6 +100,10 @@
           "maxLength": 100
         },
         "supervisorId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "accountantId": {
           "type": "string",
           "maxLength": 128
         },
@@ -170,6 +179,10 @@
           "type": "string",
           "maxLength": 64
         },
+        "report_id": {
+          "type": "string",
+          "maxLength": 128
+        },
         "is_read": {
           "type": "number"
         },
@@ -182,7 +195,7 @@
     },
     "VisitReport": {
       "title": "VisitReport",
-      "description": "Field visit report collected by a field representative with financial transaction types, currency, GPS, photos, and voice notes.",
+      "description": "Field visit report or personal stop notice collected by a field representative and scoped to assigned supervisor and accountant.",
       "type": "object",
       "properties": {
         "id": {
@@ -212,6 +225,22 @@
         "supervisorId": {
           "type": "string",
           "maxLength": 128
+        },
+        "accountantId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reportCategory": {
+          "type": "string",
+          "enum": ["visit", "personal_stop"]
+        },
+        "visitOutcomeType": {
+          "type": "string",
+          "enum": ["with_financial", "without_financial", ""]
+        },
+        "noFinancialReasons": {
+          "type": "array",
+          "description": "Selected no-financial reasons (client_present_no_financial, client_absent, shop_closed)"
         },
         "governorate": {
           "type": "string",

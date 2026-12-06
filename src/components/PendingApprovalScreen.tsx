@@ -46,6 +46,11 @@ export const PendingApprovalScreen: React.FC<PendingApprovalScreenProps> = ({
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4">
       <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 text-center sm:p-8">
+        <img
+          src="/assets/aistudio/_______7d4fc6a7.JPG"
+          alt="ACDIVET"
+          className="mx-auto mb-4 h-10 w-auto object-contain"
+        />
         <div
           className={`mx-auto flex h-14 w-14 items-center justify-center rounded-2xl ${
             isPending ? 'bg-amber-50 text-amber-700' : 'bg-red-50 text-red-700'

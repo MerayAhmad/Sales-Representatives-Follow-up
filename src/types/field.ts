@@ -1,4 +1,4 @@
-export type UserRole = 'admin' | 'supervisor' | 'rep';
+export type UserRole = 'admin' | 'supervisor' | 'accountant' | 'rep';
 
 export type AccountStatus = 'pending' | 'active' | 'rejected' | 'suspended';
 
@@ -12,6 +12,15 @@ export type LegacyClientType =
   | 'distributor';
 
 export type ClientType = ActiveClientType | LegacyClientType;
+
+export type ReportCategory = 'visit' | 'personal_stop';
+
+export type VisitOutcomeType = 'with_financial' | 'without_financial' | '';
+
+export type NoFinancialReason =
+  | 'client_present_no_financial'
+  | 'client_absent'
+  | 'shop_closed';
 
 export type FinancialTransactionType =
   | 'cash_invoice'
@@ -49,6 +58,8 @@ export interface UserProfile {
   isActive: boolean;
   supervisorId: string | null;
   supervisorName: string;
+  accountantId: string | null;
+  accountantName: string;
   unreadNotifications: number;
   reportCount?: number;
   clientCount?: number;
@@ -62,6 +73,7 @@ export interface AppNotification {
   title: string;
   body: string;
   type: string;
+  report_id?: string;
   is_read: number;
   created_at: string;
 }
@@ -72,6 +84,8 @@ export interface ClientRecord {
   repName: string;
   supervisorId?: string | null;
   supervisorName?: string;
+  accountantId?: string | null;
+  accountantName?: string;
   clientName: string;
   clientType: ClientType;
   clientPhone: string;
@@ -113,6 +127,11 @@ export interface VisitReport {
   repName: string;
   supervisorId?: string | null;
   supervisorName?: string;
+  accountantId?: string | null;
+  accountantName?: string;
+  reportCategory: ReportCategory;
+  visitOutcomeType: VisitOutcomeType;
+  noFinancialReasons: NoFinancialReason[];
   governorate: string;
   area: string;
   clientName: string;
@@ -145,6 +164,9 @@ export interface LocalOutboxReport {
   clientReportId: string;
   clientId?: string;
   saveAsNewClient?: boolean;
+  reportCategory: ReportCategory;
+  visitOutcomeType: VisitOutcomeType;
+  noFinancialReasons: NoFinancialReason[];
   repId: string;
   repName: string;
   governorate: string;
@@ -202,6 +224,23 @@ export const CLIENT_TYPE_LABELS: Record<ClientType, string> = {
   distributor: 'موزع / مستودع',
 };
 
+export const VISIT_OUTCOME_LABELS: Record<Exclude<VisitOutcomeType, ''>, string> = {
+  with_financial: 'زيارة مع حركة مالية',
+  without_financial: 'زيارة بدون حركة مالية',
+};
+
+export const NO_FINANCIAL_REASON_OPTIONS: { value: NoFinancialReason; label: string }[] = [
+  { value: 'client_present_no_financial', label: 'العميل موجود بدون حركة مالية' },
+  { value: 'client_absent', label: 'العميل غير موجود' },
+  { value: 'shop_closed', label: 'محل العميل مغلق' },
+];
+
+export const NO_FINANCIAL_REASON_LABELS: Record<NoFinancialReason, string> = {
+  client_present_no_financial: 'العميل موجود بدون حركة مالية',
+  client_absent: 'العميل غير موجود',
+  shop_closed: 'محل العميل مغلق',
+};
+
 export const FINANCIAL_TYPE_OPTIONS: { value: FinancialTransactionType; label: string }[] = [
   { value: 'cash_invoice', label: 'فاتورة نقدي' },
   { value: 'credit_invoice', label: 'فاتورة دين' },
@@ -253,6 +292,7 @@ export const REVIEW_STATUS_LABELS: Record<ReviewStatus, string> = {
 export const ROLE_LABELS: Record<UserRole, string> = {
   admin: 'مدير النظام',
   supervisor: 'مشرف المندوبين',
+  accountant: 'محاسب',
   rep: 'مندوب ميداني',
 };
 

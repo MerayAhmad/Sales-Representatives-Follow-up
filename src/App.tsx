@@ -7,15 +7,23 @@ import { NotificationsPanel } from './components/NotificationsPanel';
 import { PendingApprovalScreen } from './components/PendingApprovalScreen';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { RepFieldWorkspace } from './components/RepFieldWorkspace';
+import { ReportDetailDrawer } from './components/ReportDetailDrawer';
 import { SupervisorDashboard } from './components/SupervisorDashboard';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { fetchCurrentUser, getAuthToken, setAuthToken, setUnauthorizedHandler } from './lib/api';
+import {
+  ApiError,
+  fetchCurrentUser,
+  fetchReportById,
+  getAuthToken,
+  logoutSession,
+  setUnauthorizedHandler,
+} from './lib/api';
 import {
   cacheUserProfile,
   clearCachedUserProfile,
   getCachedUserProfile,
 } from './lib/offlineDb';
-import { ROLE_LABELS, type UserProfile } from './types/field';
+import { ROLE_LABELS, type UserProfile, type VisitReport } from './types/field';
 
 function AppShell() {
   const isOnline = useOnlineStatus();
@@ -25,6 +33,9 @@ function AppShell() {
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [adminViewMode, setAdminViewMode] = useState<'admin' | 'supervisor' | 'rep'>('admin');
   const [supViewMode, setSupViewMode] = useState<'supervisor' | 'rep'>('supervisor');
+  const [notificationReport, setNotificationReport] = useState<VisitReport | null>(null);
+  const [notificationError, setNotificationError] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     setUnauthorizedHandler((msg) => {
@@ -38,15 +49,37 @@ function AppShell() {
     };
   }, []);
 
+  // Restore session cleanly across app close/reopen using server-side HttpOnly session cookie (or cached profile when offline)
   useEffect(() => {
     let active = true;
     (async () => {
-      // If opened completely offline on Android PWA, restore cached display profile for offline field entry
-      if (!navigator.onLine) {
-        const cached = await getCachedUserProfile();
-        if (cached && active) {
-          setProfile(cached);
+      if (navigator.onLine) {
+        try {
+          const fresh = await fetchCurrentUser();
+          if (active) {
+            setProfile(fresh);
+            if (fresh.role === 'admin') setAdminViewMode('admin');
+            if (fresh.role === 'supervisor') setSupViewMode('supervisor');
+            await cacheUserProfile(fresh);
+          }
+          if (active) setReady(true);
+          return;
+        } catch (err) {
+          // If 401/403 (never logged in, signed out, or expired), clear cached profile and show AuthGate cleanly
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            await clearCachedUserProfile();
+            if (active) setReady(true);
+            return;
+          }
         }
+      }
+
+      // Offline startup or transient server error: restore cached profile for offline field entry
+      const cached = await getCachedUserProfile();
+      if (cached && active) {
+        setProfile(cached);
+        if (cached.role === 'admin') setAdminViewMode('admin');
+        if (cached.role === 'supervisor') setSupViewMode('supervisor');
       }
       if (active) setReady(true);
     })();
@@ -55,9 +88,22 @@ function AppShell() {
     };
   }, []);
 
+  // Unlock session token automatically from HttpOnly cookie when reconnecting online
+  useEffect(() => {
+    if (!profile || !isOnline || getAuthToken()) return;
+    fetchCurrentUser()
+      .then(async (fresh) => {
+        setProfile(fresh);
+        await cacheUserProfile(fresh);
+      })
+      .catch(() => {
+        // Handled by unauthorized handler if session expired
+      });
+  }, [profile, isOnline]);
+
   // Poll notifications / user status periodically while online
   useEffect(() => {
-    if (!profile || !isOnline || !getAuthToken()) return;
+    if (!profile || !isOnline) return;
     const timer = window.setInterval(async () => {
       try {
         const fresh = await fetchCurrentUser();
@@ -71,10 +117,23 @@ function AppShell() {
   }, [profile?.id, isOnline]);
 
   const handleSignOut = async () => {
-    setAuthToken(null);
+    await logoutSession();
     await clearCachedUserProfile();
     setProfile(null);
     setApprovalBanner(null);
+    setNotificationReport(null);
+  };
+
+  const handleOpenReportFromNotification = async (reportId: string) => {
+    setNotificationError(null);
+    try {
+      const report = await fetchReportById(reportId);
+      setNotificationReport(report);
+    } catch (err) {
+      setNotificationError(
+        err instanceof Error ? err.message : 'تعذر فتح تفاصيل الاستمارة المطلوبة.'
+      );
+    }
   };
 
   if (!ready) {
@@ -112,9 +171,12 @@ function AppShell() {
           setProfile(updated);
           await cacheUserProfile(updated);
           if (updated.status === 'active') {
+            const linkedParts: string[] = [];
+            if (updated.supervisorName) linkedParts.push(`المشرف: ${updated.supervisorName}`);
+            if (updated.accountantName) linkedParts.push(`المحاسب: ${updated.accountantName}`);
             setApprovalBanner(
-              updated.supervisorName
-                ? `تم قبول طلبك وتفعيل حسابك! تم ربطك بالمشرف: ${updated.supervisorName}.`
+              linkedParts.length > 0
+                ? `تم قبول طلبك وتفعيل حسابك! تم ربطك بـ ${linkedParts.join(' و ')}.`
                 : 'تم قبول طلبك وتفعيل حسابك من قبل مدير النظام! يمكنك الآن استخدام التطبيق.'
             );
           }
@@ -146,6 +208,14 @@ function AppShell() {
               onClearedUnread={() =>
                 setProfile((prev) => (prev ? { ...prev, unreadNotifications: 0 } : prev))
               }
+              onDecrementUnread={() =>
+                setProfile((prev) =>
+                  prev
+                    ? { ...prev, unreadNotifications: Math.max(0, prev.unreadNotifications - 1) }
+                    : prev
+                )
+              }
+              onOpenReport={handleOpenReportFromNotification}
             />
             <PWAInstallButton compact />
             <button
@@ -181,6 +251,21 @@ function AppShell() {
               type="button"
               onClick={() => setApprovalBanner(null)}
               className="text-emerald-700 hover:text-emerald-900"
+            >
+              إغلاق
+            </button>
+          </div>
+        </div>
+      )}
+
+      {notificationError && (
+        <div className="border-b border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800">
+          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3 px-2">
+            <span>{notificationError}</span>
+            <button
+              type="button"
+              onClick={() => setNotificationError(null)}
+              className="text-red-700 hover:text-red-900"
             >
               إغلاق
             </button>
@@ -254,7 +339,7 @@ function AppShell() {
             </div>
           ) : (
             <span className="text-xs font-semibold text-teal-800">
-              {ROLE_LABELS[profile.role]}
+              {profile.role === 'accountant' ? 'لوحة المحاسب' : ROLE_LABELS[profile.role]}
             </span>
           )}
 
@@ -273,22 +358,35 @@ function AppShell() {
           <AdminDashboard
             user={profile}
             isOnline={isOnline}
+            refreshTick={refreshTick}
             onProfileUpdated={(updated) => setProfile(updated)}
           />
         ) : adminViewMode === 'supervisor' ? (
-          <SupervisorDashboard user={profile} isOnline={isOnline} />
+          <SupervisorDashboard user={profile} isOnline={isOnline} refreshTick={refreshTick} />
         ) : (
           <RepFieldWorkspace user={profile} isOnline={isOnline} />
         )
       ) : profile.role === 'supervisor' ? (
         supViewMode === 'supervisor' ? (
-          <SupervisorDashboard user={profile} isOnline={isOnline} />
+          <SupervisorDashboard user={profile} isOnline={isOnline} refreshTick={refreshTick} />
         ) : (
           <RepFieldWorkspace user={profile} isOnline={isOnline} />
         )
+      ) : profile.role === 'accountant' ? (
+        <SupervisorDashboard user={profile} isOnline={isOnline} refreshTick={refreshTick} />
       ) : (
         <RepFieldWorkspace user={profile} isOnline={isOnline} />
       )}
+
+      <ReportDetailDrawer
+        report={notificationReport}
+        userRole={profile.role}
+        onClose={() => setNotificationReport(null)}
+        onUpdated={() => {
+          setNotificationReport(null);
+          setRefreshTick((t) => t + 1);
+        }}
+      />
     </div>
   );
 }

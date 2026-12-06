@@ -26,8 +26,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({ isOnline, initialNotice, onA
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
 
-  // Register state (Rep or Supervisor)
-  const [regRole, setRegRole] = useState<'rep' | 'supervisor'>('rep');
+  // Register state (Rep, Supervisor, or Accountant)
+  const [regRole, setRegRole] = useState<'rep' | 'supervisor' | 'accountant'>('rep');
   const [regFullName, setRegFullName] = useState('');
   const [regUsername, setRegUsername] = useState('');
   const [regPassword, setRegPassword] = useState('');
@@ -294,7 +294,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ isOnline, initialNotice, onA
                         الدخول إلى حسابك
                       </h2>
                       <p className="text-xs text-slate-500">
-                        للمندوبين ومشرفي المندوبين ومدير النظام
+                        للمندوبين ومشرفي المندوبين والمحاسبين ومدير النظام
                       </p>
                     </div>
                   </div>
@@ -363,11 +363,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({ isOnline, initialNotice, onA
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700">نوع الحساب</label>
-                    <div className="mt-1.5 grid grid-cols-2 gap-2">
+                    <div className="mt-1.5 grid grid-cols-3 gap-2">
                       <button
                         type="button"
                         onClick={() => setRegRole('rep')}
-                        className={`min-h-[44px] rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                        className={`min-h-[44px] rounded-xl border px-2 py-2 text-xs font-semibold transition-colors ${
                           regRole === 'rep'
                             ? 'border-teal-700 bg-teal-50 text-teal-900'
                             : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -378,13 +378,24 @@ export const AuthGate: React.FC<AuthGateProps> = ({ isOnline, initialNotice, onA
                       <button
                         type="button"
                         onClick={() => setRegRole('supervisor')}
-                        className={`min-h-[44px] rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                        className={`min-h-[44px] rounded-xl border px-2 py-2 text-xs font-semibold transition-colors ${
                           regRole === 'supervisor'
                             ? 'border-teal-700 bg-teal-50 text-teal-900'
                             : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                         }`}
                       >
                         مشرف مندوبين
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRegRole('accountant')}
+                        className={`min-h-[44px] rounded-xl border px-2 py-2 text-xs font-semibold transition-colors ${
+                          regRole === 'accountant'
+                            ? 'border-teal-700 bg-teal-50 text-teal-900'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        محاسب
                       </button>
                     </div>
                   </div>

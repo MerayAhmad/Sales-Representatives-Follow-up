@@ -6,8 +6,11 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 
-type UserRole = 'admin' | 'supervisor' | 'rep';
+type UserRole = 'admin' | 'supervisor' | 'accountant' | 'rep';
 type AccountStatus = 'pending' | 'active' | 'rejected' | 'suspended';
+type ReportCategory = 'visit' | 'personal_stop';
+type VisitOutcomeType = 'with_financial' | 'without_financial' | '';
+type NoFinancialReason = 'client_present_no_financial' | 'client_absent' | 'shop_closed';
 
 interface UserDoc {
   id: string;
@@ -21,6 +24,7 @@ interface UserDoc {
   role: UserRole;
   status: AccountStatus;
   supervisorId: string | null;
+  accountantId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -31,6 +35,7 @@ interface NotificationDoc {
   title: string;
   body: string;
   type: string;
+  report_id?: string;
   is_read: number;
   created_at: string;
 }
@@ -40,6 +45,7 @@ interface ClientDoc {
   repId: string;
   repName: string;
   supervisorId: string | null;
+  accountantId: string | null;
   clientName: string;
   clientType: 'doctor' | 'breeder' | 'pharmacy';
   clientPhone: string;
@@ -60,6 +66,10 @@ interface VisitReportDoc {
   repId: string;
   repName: string;
   supervisorId: string | null;
+  accountantId: string | null;
+  reportCategory?: ReportCategory;
+  visitOutcomeType?: VisitOutcomeType;
+  noFinancialReasons?: NoFinancialReason[];
   governorate: string;
   area: string;
   clientName: string;
@@ -92,11 +102,86 @@ interface VisitReportDoc {
 
 interface AuthedRequest extends Request {
   authUser?: UserDoc;
+  authToken?: string;
 }
 
 interface FirebaseAppletConfig {
   projectId?: string;
   firestoreDatabaseId?: string;
+}
+
+const SESSION_COOKIE_NAME = 'akbaytara_session';
+const SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 14; // 14 days
+
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${SESSION_MAX_AGE_SEC}`,
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function hasValidCsrfSignal(req: Request): boolean {
+  if (req.headers['x-requested-with'] === 'akbaytara-spa') {
+    return true;
+  }
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const origin = String(req.headers.origin || '').trim();
+  if (host && origin) {
+    try {
+      const originHost = new URL(origin).host;
+      return originHost === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 // Cached signing secret for local/ADC fallback; Vercel derives deterministically from server-only service account JSON
@@ -295,7 +380,12 @@ function normalizeUserDoc(docId: string, raw: Record<string, unknown> | undefine
   const data = raw || {};
   const rawRole = data.role;
   const role: UserRole =
-    rawRole === 'admin' || rawRole === 'supervisor' || rawRole === 'rep' ? rawRole : 'rep';
+    rawRole === 'admin' ||
+    rawRole === 'supervisor' ||
+    rawRole === 'accountant' ||
+    rawRole === 'rep'
+      ? rawRole
+      : 'rep';
   const rawStatus = data.status;
   const status: AccountStatus =
     rawStatus === 'pending' ||
@@ -322,27 +412,38 @@ function normalizeUserDoc(docId: string, raw: Record<string, unknown> | undefine
     status,
     supervisorId:
       typeof data.supervisorId === 'string' && data.supervisorId ? data.supervisorId : null,
+    accountantId:
+      typeof data.accountantId === 'string' && data.accountantId ? data.accountantId : null,
     createdAt: toIsoString(data.createdAt, now),
     updatedAt: toIsoString(data.updatedAt, now),
   };
 }
 
+async function resolveUserName(
+  db: Firestore,
+  userId: string | null,
+  nameCache?: Map<string, string>
+): Promise<string> {
+  if (!userId) return '';
+  if (nameCache && nameCache.has(userId)) {
+    return nameCache.get(userId) || '';
+  }
+  const snap = await db.collection('users').doc(userId).get();
+  const name = snap.exists ? String(snap.data()?.fullName || '') : '';
+  if (nameCache) nameCache.set(userId, name);
+  return name;
+}
+
 async function hydrateUser(
   db: Firestore,
   user: UserDoc,
-  supNameCache?: Map<string, string>,
+  staffNameCache?: Map<string, string>,
   unreadOverride?: number
 ) {
-  let supervisorName = '';
-  if (user.supervisorId) {
-    if (supNameCache && supNameCache.has(user.supervisorId)) {
-      supervisorName = supNameCache.get(user.supervisorId) || '';
-    } else {
-      const supSnap = await db.collection('users').doc(user.supervisorId).get();
-      supervisorName = supSnap.exists ? String(supSnap.data()?.fullName || '') : '';
-      if (supNameCache) supNameCache.set(user.supervisorId, supervisorName);
-    }
-  }
+  const [supervisorName, accountantName] = await Promise.all([
+    resolveUserName(db, user.supervisorId, staffNameCache),
+    resolveUserName(db, user.accountantId, staffNameCache),
+  ]);
 
   let unreadNotifications = unreadOverride;
   if (unreadNotifications === undefined) {
@@ -365,6 +466,8 @@ async function hydrateUser(
     status: user.status,
     supervisorId: user.supervisorId || null,
     supervisorName,
+    accountantId: user.accountantId || null,
+    accountantName,
     unreadNotifications,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
@@ -376,7 +479,8 @@ async function addNotification(
   userId: string,
   title: string,
   body: string,
-  type: string
+  type: string,
+  reportId?: string
 ) {
   const id = `ntf_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const docData: NotificationDoc = {
@@ -385,6 +489,7 @@ async function addNotification(
     title: title.slice(0, 140),
     body: body.slice(0, 500),
     type,
+    ...(reportId ? { report_id: reportId.slice(0, 128) } : {}),
     is_read: 0,
     created_at: new Date().toISOString(),
   };
@@ -429,6 +534,7 @@ async function ensureEnvAdminSynced(db: Firestore): Promise<void> {
         role: 'admin',
         status: 'active',
         supervisorId: null,
+        accountantId: null,
         createdAt: now,
         updatedAt: now,
       };
@@ -462,23 +568,44 @@ function asyncHandler(
 
 const requireAuth = asyncHandler(async (req: AuthedRequest, res: Response, next: NextFunction) => {
   const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
+  let token = '';
+  let usedCookieAuth = false;
+
+  if (authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice(7).trim();
+  } else {
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      token = cookies[SESSION_COOKIE_NAME];
+      usedCookieAuth = true;
+    }
+  }
+
+  if (!token) {
     res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.' });
     return;
   }
-  const token = authHeader.slice(7).trim();
+
+  if (usedCookieAuth && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && !hasValidCsrfSignal(req)) {
+    res.status(403).json({ error: 'طلب غير مصرح به.' });
+    return;
+  }
+
   const db = getDb();
   const decoded = await verifyToken(db, token);
   if (!decoded) {
+    if (usedCookieAuth) clearSessionCookie(req, res);
     res.status(401).json({ error: 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول.' });
     return;
   }
   const snap = await db.collection('users').doc(decoded.sub).get();
   if (!snap.exists) {
+    if (usedCookieAuth) clearSessionCookie(req, res);
     res.status(401).json({ error: 'الحساب غير موجود.' });
     return;
   }
   req.authUser = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+  req.authToken = token;
   next();
 });
 
@@ -573,6 +700,7 @@ app.post(
       role: 'admin',
       status: 'active',
       supervisorId: null,
+      accountantId: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -599,8 +727,10 @@ app.post(
       return;
     }
 
+    const token = await signToken(db, id);
+    setSessionCookie(req, res, token);
     res.status(201).json({
-      token: await signToken(db, id),
+      token,
       user: await hydrateUser(db, newAdmin, undefined, 0),
     });
   })
@@ -623,7 +753,12 @@ app.post(
         : 'دمشق';
     const territory =
       typeof req.body?.territory === 'string' ? req.body.territory.trim().slice(0, 100) : '';
-    const requestedRole: UserRole = req.body?.role === 'supervisor' ? 'supervisor' : 'rep';
+    const requestedRole: UserRole =
+      req.body?.role === 'supervisor'
+        ? 'supervisor'
+        : req.body?.role === 'accountant'
+        ? 'accountant'
+        : 'rep';
 
     if (fullName.length < 2 || fullName.length > 100) {
       res.status(400).json({ error: 'يرجى إدخال الاسم الكامل (حرفان على الأقل).' });
@@ -640,10 +775,9 @@ app.post(
       return;
     }
 
-    const id = `${requestedRole === 'supervisor' ? 'sup' : 'rep'}_${crypto
-      .randomUUID()
-      .replace(/-/g, '')
-      .slice(0, 14)}`;
+    const prefix =
+      requestedRole === 'supervisor' ? 'sup' : requestedRole === 'accountant' ? 'acc' : 'rep';
+    const id = `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
     const now = new Date().toISOString();
 
     const newUser: UserDoc = {
@@ -658,6 +792,7 @@ app.post(
       role: requestedRole,
       status: 'pending',
       supervisorId: null,
+      accountantId: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -680,7 +815,12 @@ app.post(
 
     // Notify active System Admin(s) of new registration request
     const adminsSnap = await db.collection('users').where('role', '==', 'admin').get();
-    const roleLabel = requestedRole === 'supervisor' ? 'مشرف مندوبين' : 'مندوب ميداني';
+    const roleLabel =
+      requestedRole === 'supervisor'
+        ? 'مشرف مندوبين'
+        : requestedRole === 'accountant'
+        ? 'محاسب'
+        : 'مندوب ميداني';
     for (const admDoc of adminsSnap.docs) {
       const adm = normalizeUserDoc(admDoc.id, admDoc.data() as Record<string, unknown>);
       if (adm.status === 'active') {
@@ -694,8 +834,10 @@ app.post(
       }
     }
 
+    const token = await signToken(db, id);
+    setSessionCookie(req, res, token);
     res.status(201).json({
-      token: await signToken(db, id),
+      token,
       user: await hydrateUser(db, newUser, undefined, 0),
     });
   })
@@ -729,19 +871,36 @@ app.post(
       return;
     }
 
+    const token = await signToken(db, user.id);
+    setSessionCookie(req, res, token);
     res.json({
-      token: await signToken(db, user.id),
+      token,
       user: await hydrateUser(db, user),
     });
   })
 );
+
+app.post('/api/auth/logout', (req, res) => {
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME] && !hasValidCsrfSignal(req)) {
+    res.status(403).json({ error: 'طلب غير مصرح به.' });
+    return;
+  }
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
 
 app.get(
   '/api/auth/me',
   requireAuth,
   asyncHandler(async (req: AuthedRequest, res) => {
     const db = getDb();
-    res.json({ user: await hydrateUser(db, req.authUser!) });
+    const freshToken = await signToken(db, req.authUser!.id);
+    setSessionCookie(req, res, freshToken);
+    res.json({
+      token: freshToken,
+      user: await hydrateUser(db, req.authUser!),
+    });
   })
 );
 
@@ -786,6 +945,31 @@ app.post(
   })
 );
 
+app.post(
+  '/api/notifications/:id/read',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const db = getDb();
+    const ntfId = String(req.params.id || '').trim();
+    if (!ntfId) {
+      res.status(400).json({ error: 'معرف الإشعار غير صالح.' });
+      return;
+    }
+    const ref = db.collection('notifications').doc(ntfId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      res.json({ ok: true });
+      return;
+    }
+    if (String(snap.data()?.user_id || '') !== req.authUser!.id) {
+      res.status(403).json({ error: 'غير مصرح.' });
+      return;
+    }
+    await ref.update({ is_read: 1 });
+    res.json({ ok: true });
+  })
+);
+
 // --- Admin Endpoints ---
 app.get(
   '/api/admin/users',
@@ -802,9 +986,9 @@ app.get(
     const allUsers = usersSnap.docs.map((d) =>
       normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
     );
-    const supNameMap = new Map<string, string>();
+    const staffNameMap = new Map<string, string>();
     for (const u of allUsers) {
-      supNameMap.set(u.id, u.fullName);
+      staffNameMap.set(u.id, u.fullName);
     }
 
     const reportCounts = new Map<string, number>();
@@ -847,7 +1031,9 @@ app.get(
       role: u.role,
       status: u.status,
       supervisorId: u.supervisorId || null,
-      supervisorName: u.supervisorId ? supNameMap.get(u.supervisorId) || '' : '',
+      supervisorName: u.supervisorId ? staffNameMap.get(u.supervisorId) || '' : '',
+      accountantId: u.accountantId || null,
+      accountantName: u.accountantId ? staffNameMap.get(u.accountantId) || '' : '',
       unreadNotifications: 0,
       reportCount: reportCounts.get(u.id) || 0,
       clientCount: clientCounts.get(u.id) || 0,
@@ -962,7 +1148,9 @@ app.patch(
     const nextRole: UserRole =
       target.role === 'admin'
         ? 'admin'
-        : req.body?.role === 'supervisor' || req.body?.role === 'rep'
+        : req.body?.role === 'supervisor' ||
+          req.body?.role === 'accountant' ||
+          req.body?.role === 'rep'
         ? req.body.role
         : target.role;
 
@@ -1003,6 +1191,28 @@ app.patch(
       }
     }
 
+    let nextAccountantId: string | null = target.accountantId || null;
+    let assignedAccName = '';
+    if (nextRole !== 'rep') {
+      nextAccountantId = null;
+    } else if (req.body?.accountantId !== undefined) {
+      const rawAcc = req.body.accountantId;
+      if (!rawAcc) {
+        nextAccountantId = null;
+      } else {
+        const accSnap = await db.collection('users').doc(String(rawAcc)).get();
+        const accData = accSnap.exists
+          ? normalizeUserDoc(accSnap.id, accSnap.data() as Record<string, unknown>)
+          : undefined;
+        if (!accData || accData.role !== 'accountant') {
+          res.status(400).json({ error: 'المحاسب المحدد غير صالح.' });
+          return;
+        }
+        nextAccountantId = accData.id;
+        assignedAccName = accData.fullName;
+      }
+    }
+
     const now = new Date().toISOString();
     const updates = {
       id: target.id,
@@ -1014,13 +1224,16 @@ app.patch(
       role: nextRole,
       status: nextStatus,
       supervisorId: nextSupervisorId,
+      accountantId: nextAccountantId,
       updatedAt: now,
     };
 
     await targetRef.update(updates);
 
-    // If rep's supervisor changed, sync supervisorId across their reports and clients
-    if (nextRole === 'rep' && nextSupervisorId !== target.supervisorId) {
+    // If rep's supervisor or accountant changed, sync across their reports and clients
+    const supChanged = nextRole === 'rep' && nextSupervisorId !== (target.supervisorId || null);
+    const accChanged = nextRole === 'rep' && nextAccountantId !== (target.accountantId || null);
+    if (supChanged || accChanged) {
       const [repReportsSnap, repClientsSnap] = await Promise.all([
         db.collection('visit_reports').where('repId', '==', target.id).get(),
         db.collection('clients').where('repId', '==', target.id).get(),
@@ -1029,15 +1242,30 @@ app.patch(
       const batch = db.batch();
       let hasUpdates = false;
       for (const rDoc of repReportsSnap.docs) {
-        const curSup = rDoc.data()?.supervisorId || null;
-        if (nextSupervisorId && (!curSup || curSup === (target.supervisorId || null))) {
-          batch.update(rDoc.ref, { supervisorId: nextSupervisorId, updatedAt: now });
+        const patch: Record<string, unknown> = {};
+        if (supChanged && (rDoc.data()?.supervisorId || null) !== nextSupervisorId) {
+          patch.supervisorId = nextSupervisorId;
+        }
+        if (accChanged && (rDoc.data()?.accountantId || null) !== nextAccountantId) {
+          patch.accountantId = nextAccountantId;
+        }
+        if (Object.keys(patch).length > 0) {
+          patch.updatedAt = now;
+          batch.update(rDoc.ref, patch);
           hasUpdates = true;
         }
       }
       for (const cDoc of repClientsSnap.docs) {
-        if ((cDoc.data()?.supervisorId || null) !== nextSupervisorId) {
-          batch.update(cDoc.ref, { supervisorId: nextSupervisorId, updatedAt: now });
+        const patch: Record<string, unknown> = {};
+        if (supChanged && (cDoc.data()?.supervisorId || null) !== nextSupervisorId) {
+          patch.supervisorId = nextSupervisorId;
+        }
+        if (accChanged && (cDoc.data()?.accountantId || null) !== nextAccountantId) {
+          patch.accountantId = nextAccountantId;
+        }
+        if (Object.keys(patch).length > 0) {
+          patch.updatedAt = now;
+          batch.update(cDoc.ref, patch);
           hasUpdates = true;
         }
       }
@@ -1050,14 +1278,21 @@ app.patch(
       const supSnap = await db.collection('users').doc(nextSupervisorId).get();
       assignedSupName = supSnap.exists ? String(supSnap.data()?.fullName || '') : '';
     }
+    if (nextAccountantId && !assignedAccName) {
+      const accSnap = await db.collection('users').doc(nextAccountantId).get();
+      assignedAccName = accSnap.exists ? String(accSnap.data()?.fullName || '') : '';
+    }
 
     if (target.status !== 'active' && nextStatus === 'active') {
-      const extra = assignedSupName ? ` وتم ربطك بالمشرف: ${assignedSupName}.` : '';
+      const parts: string[] = [];
+      if (assignedSupName) parts.push(`تم ربطك بالمشرف: ${assignedSupName}`);
+      if (assignedAccName) parts.push(`والمحاسب: ${assignedAccName}`);
+      const extra = parts.length > 0 ? ` (${parts.join(' ')})` : '';
       await addNotification(
         db,
         target.id,
         'تم تفعيل حسابك بنجاح',
-        `وافق مدير النظام على تفعيل حسابك في أكبيطرة الميداني${extra} يمكنك الآن استخدام التطبيق بالكامل.`,
+        `وافق مدير النظام على تفعيل حسابك في أكبيطرة الميداني${extra}. يمكنك الآن استخدام التطبيق بالكامل.`,
         'account_approved'
       );
     } else if (target.status !== 'rejected' && nextStatus === 'rejected') {
@@ -1068,19 +1303,25 @@ app.patch(
         'لم يتم قبول طلب إنشاء الحساب حالياً من قبل مدير النظام. يرجى مراجعة الإدارة.',
         'account_rejected'
       );
-    } else if (
-      nextRole === 'rep' &&
-      nextSupervisorId &&
-      nextSupervisorId !== target.supervisorId &&
-      assignedSupName
-    ) {
-      await addNotification(
-        db,
-        target.id,
-        'تم تعيين المشرف المسؤول',
-        `تم ربط حسابك بالمشرف: ${assignedSupName}. ستصل جميع تقارير زياراتك إليه مباشرة.`,
-        'supervisor_assigned'
-      );
+    } else {
+      if (supChanged && nextSupervisorId && assignedSupName) {
+        await addNotification(
+          db,
+          target.id,
+          'تم تعيين المشرف المسؤول',
+          `تم ربط حسابك بالمشرف: ${assignedSupName}. ستصل تقاريرك إليه مباشرة.`,
+          'supervisor_assigned'
+        );
+      }
+      if (accChanged && nextAccountantId && assignedAccName) {
+        await addNotification(
+          db,
+          target.id,
+          'تم تعيين المحاسب المسؤول',
+          `تم ربط حسابك بالمحاسب: ${assignedAccName}. ستصل تقاريرك إليه مباشرة.`,
+          'accountant_assigned'
+        );
+      }
     }
 
     const updatedUser: UserDoc = { ...target, ...updates };
@@ -1088,35 +1329,36 @@ app.patch(
   })
 );
 
-// --- Supervisor Team Endpoint ---
+// --- Supervisor / Accountant Team Endpoint ---
 app.get(
   '/api/supervisor/team',
   requireAuth,
   requireActive,
   asyncHandler(async (req: AuthedRequest, res) => {
     const me = req.authUser!;
-    if (me.role !== 'supervisor' && me.role !== 'admin') {
+    if (me.role !== 'supervisor' && me.role !== 'accountant' && me.role !== 'admin') {
       res.status(403).json({ error: 'غير مصرح بعرض بيانات الفريق.' });
       return;
     }
 
     const db = getDb();
     let teamRows: UserDoc[];
-    const supNameMap = new Map<string, string>();
+    const staffNameMap = new Map<string, string>();
+
+    const allSnap = await db.collection('users').get();
+    const allUsers = allSnap.docs.map((d) =>
+      normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
+    );
+    for (const u of allUsers) staffNameMap.set(u.id, u.fullName);
 
     if (me.role === 'admin') {
-      const snap = await db.collection('users').get();
-      const allUsers = snap.docs.map((d) =>
-        normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
+      teamRows = allUsers.filter(
+        (u) => u.role === 'rep' || u.role === 'supervisor' || u.role === 'accountant'
       );
-      for (const u of allUsers) supNameMap.set(u.id, u.fullName);
-      teamRows = allUsers.filter((u) => u.role === 'rep' || u.role === 'supervisor');
+    } else if (me.role === 'supervisor') {
+      teamRows = allUsers.filter((u) => u.role === 'rep' && u.supervisorId === me.id);
     } else {
-      supNameMap.set(me.id, me.fullName);
-      const snap = await db.collection('users').where('supervisorId', '==', me.id).get();
-      teamRows = snap.docs
-        .map((d) => normalizeUserDoc(d.id, d.data() as Record<string, unknown>))
-        .filter((u) => u.role === 'rep');
+      teamRows = allUsers.filter((u) => u.role === 'rep' && u.accountantId === me.id);
     }
 
     teamRows.sort((a, b) => a.fullName.localeCompare(b.fullName, 'ar'));
@@ -1131,7 +1373,9 @@ app.get(
       role: u.role,
       status: u.status,
       supervisorId: u.supervisorId || null,
-      supervisorName: u.supervisorId ? supNameMap.get(u.supervisorId) || '' : '',
+      supervisorName: u.supervisorId ? staffNameMap.get(u.supervisorId) || '' : '',
+      accountantId: u.accountantId || null,
+      accountantName: u.accountantId ? staffNameMap.get(u.accountantId) || '' : '',
       unreadNotifications: 0,
       createdAt: u.createdAt,
       updatedAt: u.updatedAt,
@@ -1142,8 +1386,9 @@ app.get(
 );
 
 // --- Clients Directory Endpoints ---
-function mapClientDoc(c: Record<string, unknown>, docId: string, supNameMap: Map<string, string>) {
+function mapClientDoc(c: Record<string, unknown>, docId: string, staffNameMap: Map<string, string>) {
   const supervisorId = typeof c.supervisorId === 'string' && c.supervisorId ? c.supervisorId : null;
+  const accountantId = typeof c.accountantId === 'string' && c.accountantId ? c.accountantId : null;
   const rawType = String(c.clientType || 'pharmacy');
   const clientType =
     rawType === 'doctor' || rawType === 'breeder' || rawType === 'pharmacy'
@@ -1159,7 +1404,9 @@ function mapClientDoc(c: Record<string, unknown>, docId: string, supNameMap: Map
     repId: String(c.repId || ''),
     repName: String(c.repName || ''),
     supervisorId,
-    supervisorName: supervisorId ? supNameMap.get(supervisorId) || '' : '',
+    supervisorName: supervisorId ? staffNameMap.get(supervisorId) || '' : '',
+    accountantId,
+    accountantName: accountantId ? staffNameMap.get(accountantId) || '' : '',
     clientName: String(c.clientName || ''),
     clientType,
     clientPhone: String(c.clientPhone || ''),
@@ -1183,26 +1430,26 @@ app.get(
     const scope = req.query.scope === 'mine' ? 'mine' : 'role';
     const db = getDb();
 
-    const [supSnap, clientsSnap] = await Promise.all([
-      db.collection('users').where('role', '==', 'supervisor').get(),
+    const [usersSnap, clientsSnap] = await Promise.all([
+      db.collection('users').get(),
       me.role === 'admin' && scope !== 'mine'
         ? db.collection('clients').get()
         : me.role === 'supervisor' && scope !== 'mine'
         ? db.collection('clients').where('supervisorId', '==', me.id).get()
+        : me.role === 'accountant' && scope !== 'mine'
+        ? db.collection('clients').where('accountantId', '==', me.id).get()
         : db.collection('clients').where('repId', '==', me.id).get(),
     ]);
 
-    const supNameMap = new Map<string, string>();
-    for (const sDoc of supSnap.docs) {
+    const staffNameMap = new Map<string, string>();
+    for (const sDoc of usersSnap.docs) {
       const sData = normalizeUserDoc(sDoc.id, sDoc.data() as Record<string, unknown>);
-      supNameMap.set(sData.id, sData.fullName);
+      staffNameMap.set(sData.id, sData.fullName);
     }
-    if (me.role === 'supervisor') {
-      supNameMap.set(me.id, me.fullName);
-    }
+    staffNameMap.set(me.id, me.fullName);
 
     const clients = clientsSnap.docs
-      .map((d) => mapClientDoc(d.data() as Record<string, unknown>, d.id, supNameMap))
+      .map((d) => mapClientDoc(d.data() as Record<string, unknown>, d.id, staffNameMap))
       .sort((a, b) => a.clientName.localeCompare(b.clientName, 'ar'));
 
     res.json({ clients });
@@ -1245,6 +1492,7 @@ app.post(
     const gpsAccuracy = hasGps ? Math.max(0, Math.min(100000, Number(body.gpsAccuracy) || 0)) : 0;
 
     const assignedSupervisorId = me.role === 'rep' ? me.supervisorId || null : me.id;
+    const assignedAccountantId = me.role === 'rep' ? me.accountantId || null : null;
     const now = new Date().toISOString();
     const createdAt =
       typeof body.createdAt === 'string' && body.createdAt.length >= 10
@@ -1274,6 +1522,7 @@ app.post(
       repId: me.id,
       repName: me.fullName,
       supervisorId: assignedSupervisorId,
+      accountantId: assignedAccountantId,
       clientName,
       clientType,
       clientPhone,
@@ -1293,11 +1542,20 @@ app.post(
 );
 
 // --- Visit Reports Endpoints ---
-function mapReportDoc(r: VisitReportDoc, supNameMap: Map<string, string>) {
+function mapReportDoc(r: VisitReportDoc, staffNameMap: Map<string, string>) {
   const invoiceAmount =
     r.invoiceAmount !== undefined ? Number(r.invoiceAmount) || 0 : Number(r.orderValueSyp) || 0;
   const invoiceCurrency: 'SYP' | 'USD' = r.invoiceCurrency === 'USD' ? 'USD' : 'SYP';
   const financialTypes = Array.isArray(r.financialTypes) ? r.financialTypes : [];
+  const reportCategory: ReportCategory =
+    r.reportCategory === 'personal_stop' ? 'personal_stop' : 'visit';
+  const visitOutcomeType: VisitOutcomeType =
+    r.visitOutcomeType === 'with_financial' || r.visitOutcomeType === 'without_financial'
+      ? r.visitOutcomeType
+      : financialTypes.length > 0 || invoiceAmount > 0
+      ? 'with_financial'
+      : '';
+  const noFinancialReasons = Array.isArray(r.noFinancialReasons) ? r.noFinancialReasons : [];
 
   return {
     id: r.id,
@@ -1306,7 +1564,12 @@ function mapReportDoc(r: VisitReportDoc, supNameMap: Map<string, string>) {
     repId: r.repId,
     repName: r.repName,
     supervisorId: r.supervisorId || null,
-    supervisorName: r.supervisorId ? supNameMap.get(r.supervisorId) || '' : '',
+    supervisorName: r.supervisorId ? staffNameMap.get(r.supervisorId) || '' : '',
+    accountantId: r.accountantId || null,
+    accountantName: r.accountantId ? staffNameMap.get(r.accountantId) || '' : '',
+    reportCategory,
+    visitOutcomeType,
+    noFinancialReasons,
     governorate: r.governorate,
     area: r.area || '',
     clientName: r.clientName,
@@ -1345,29 +1608,68 @@ app.get(
     const scope = req.query.scope === 'mine' ? 'mine' : 'role';
     const db = getDb();
 
-    const [supSnap, reportsSnap] = await Promise.all([
-      db.collection('users').where('role', '==', 'supervisor').get(),
+    const [usersSnap, reportsSnap] = await Promise.all([
+      db.collection('users').get(),
       me.role === 'admin' && scope !== 'mine'
         ? db.collection('visit_reports').get()
         : me.role === 'supervisor' && scope !== 'mine'
         ? db.collection('visit_reports').where('supervisorId', '==', me.id).get()
+        : me.role === 'accountant' && scope !== 'mine'
+        ? db.collection('visit_reports').where('accountantId', '==', me.id).get()
         : db.collection('visit_reports').where('repId', '==', me.id).get(),
     ]);
 
-    const supNameMap = new Map<string, string>();
-    for (const sDoc of supSnap.docs) {
+    const staffNameMap = new Map<string, string>();
+    for (const sDoc of usersSnap.docs) {
       const sData = normalizeUserDoc(sDoc.id, sDoc.data() as Record<string, unknown>);
-      supNameMap.set(sData.id, sData.fullName);
+      staffNameMap.set(sData.id, sData.fullName);
     }
-    if (me.role === 'supervisor') {
-      supNameMap.set(me.id, me.fullName);
-    }
+    staffNameMap.set(me.id, me.fullName);
 
     const reports = reportsSnap.docs
-      .map((d) => mapReportDoc(d.data() as VisitReportDoc, supNameMap))
+      .map((d) => mapReportDoc(d.data() as VisitReportDoc, staffNameMap))
       .sort((a, b) => b.visitedAtIso.localeCompare(a.visitedAtIso));
 
     res.json({ reports });
+  })
+);
+
+app.get(
+  '/api/reports/:id',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const reportId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const reportSnap = await db.collection('visit_reports').doc(reportId).get();
+    if (!reportSnap.exists) {
+      res.status(404).json({ error: 'التقرير غير موجود أو تم حذفه.' });
+      return;
+    }
+    const report = reportSnap.data() as VisitReportDoc;
+
+    const allowed =
+      me.role === 'admin' ||
+      report.repId === me.id ||
+      (me.role === 'supervisor' && report.supervisorId === me.id) ||
+      (me.role === 'accountant' && report.accountantId === me.id);
+
+    if (!allowed) {
+      res.status(403).json({ error: 'غير مصرح بعرض تفاصيل هذا التقرير.' });
+      return;
+    }
+
+    const staffNameMap = new Map<string, string>();
+    if (report.supervisorId) {
+      await resolveUserName(db, report.supervisorId, staffNameMap);
+    }
+    if (report.accountantId) {
+      await resolveUserName(db, report.accountantId, staffNameMap);
+    }
+
+    res.json({ report: mapReportDoc(report, staffNameMap) });
   })
 );
 
@@ -1384,14 +1686,20 @@ app.post(
       typeof body.clientReportId === 'string'
         ? body.clientReportId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
         : '';
-    const clientName =
+    const reportCategory: ReportCategory =
+      body.reportCategory === 'personal_stop' ? 'personal_stop' : 'visit';
+    const rawClientName =
       typeof body.clientName === 'string' ? body.clientName.trim().slice(0, 120) : '';
+    const clientName =
+      reportCategory === 'personal_stop'
+        ? rawClientName || 'توقف لأسباب خاصة'
+        : rawClientName;
     const governorate =
       typeof body.governorate === 'string' && body.governorate.trim()
         ? body.governorate.trim().slice(0, 40)
         : me.governorate;
 
-    if (!clientReportId || clientName.length < 2) {
+    if (!clientReportId || (reportCategory === 'visit' && clientName.length < 2)) {
       res
         .status(400)
         .json({ error: 'بيانات التقرير غير مكتملة (معرّف التقرير واسم العميل مطلوبان).' });
@@ -1409,6 +1717,11 @@ app.post(
       'distributor',
     ];
     const validFinancialTypes = ['cash_invoice', 'credit_invoice', 'account_invoice'] as const;
+    const validNoFinancialReasons = [
+      'client_present_no_financial',
+      'client_absent',
+      'shop_closed',
+    ] as const;
     const validPurposes = [
       'promotion',
       'order',
@@ -1423,20 +1736,46 @@ app.post(
         ? body.clientId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
         : '';
     const clientType = validClientTypes.includes(body.clientType) ? body.clientType : 'pharmacy';
-    const financialTypes = Array.isArray(body.financialTypes)
-      ? Array.from(
-          new Set(
-            body.financialTypes.filter((t: unknown) =>
-              (validFinancialTypes as readonly string[]).includes(String(t))
+
+    const visitOutcomeType: VisitOutcomeType =
+      reportCategory === 'personal_stop'
+        ? ''
+        : body.visitOutcomeType === 'without_financial'
+        ? 'without_financial'
+        : body.visitOutcomeType === 'with_financial'
+        ? 'with_financial'
+        : '';
+
+    const financialTypes =
+      visitOutcomeType === 'without_financial' || reportCategory === 'personal_stop'
+        ? []
+        : Array.isArray(body.financialTypes)
+        ? (Array.from(
+            new Set(
+              body.financialTypes.filter((t: unknown) =>
+                (validFinancialTypes as readonly string[]).includes(String(t))
+              )
             )
-          )
-        ) as ('cash_invoice' | 'credit_invoice' | 'account_invoice')[]
-      : [];
+          ) as ('cash_invoice' | 'credit_invoice' | 'account_invoice')[])
+        : [];
+
+    const noFinancialReasons =
+      visitOutcomeType === 'without_financial' && Array.isArray(body.noFinancialReasons)
+        ? (Array.from(
+            new Set(
+              body.noFinancialReasons.filter((r: unknown) =>
+                (validNoFinancialReasons as readonly string[]).includes(String(r))
+              )
+            )
+          ) as NoFinancialReason[])
+        : [];
+
     const invoiceCurrency: 'SYP' | 'USD' = body.invoiceCurrency === 'USD' ? 'USD' : 'SYP';
-    const invoiceAmount = Math.min(
-      1000000000,
-      Math.max(0, Number(body.invoiceAmount ?? body.orderValueSyp) || 0)
-    );
+    const rawInvoiceAmount =
+      visitOutcomeType === 'without_financial' || reportCategory === 'personal_stop'
+        ? 0
+        : Number(body.invoiceAmount ?? body.orderValueSyp) || 0;
+    const invoiceAmount = Math.min(1000000000, Math.max(0, rawInvoiceAmount));
     const roundedInvoiceAmount =
       invoiceCurrency === 'USD'
         ? Math.round(invoiceAmount * 100) / 100
@@ -1514,6 +1853,7 @@ app.post(
         : new Date().toISOString();
 
     const assignedSupervisorId = me.role === 'rep' ? me.supervisorId || null : me.id;
+    const assignedAccountantId = me.role === 'rep' ? me.accountantId || null : null;
     const now = new Date().toISOString();
 
     const reportRef = db.collection('visit_reports').doc(clientReportId);
@@ -1532,6 +1872,10 @@ app.post(
         repId: me.id,
         repName: me.fullName,
         supervisorId: assignedSupervisorId,
+        accountantId: assignedAccountantId,
+        reportCategory,
+        visitOutcomeType,
+        noFinancialReasons,
         governorate,
         area: typeof body.area === 'string' ? body.area.trim().slice(0, 100) : '',
         clientName,
@@ -1563,14 +1907,24 @@ app.post(
       };
       await reportRef.set(reportDoc);
 
+      const ntfTitle =
+        reportCategory === 'personal_stop'
+          ? 'إشعار توقف لأسباب خاصة'
+          : 'استمارة إثبات زيارة جديدة';
+      const ntfBody =
+        reportCategory === 'personal_stop'
+          ? `أرسل المندوب ${me.fullName} إشعار توقف لأسباب خاصة (${governorate}). اضغط لعرض التفاصيل.`
+          : `أرسل المندوب ${me.fullName} استمارة إثبات زيارة: ${clientName} (${governorate}). اضغط لعرض التفاصيل.`;
+
+      const notifyTargets = new Set<string>();
       if (assignedSupervisorId && assignedSupervisorId !== me.id) {
-        await addNotification(
-          db,
-          assignedSupervisorId,
-          'تقرير زيارة ميدانية جديد',
-          `أرسل المندوب ${me.fullName} تقرير زيارة: ${clientName} (${governorate}).`,
-          'new_report'
-        );
+        notifyTargets.add(assignedSupervisorId);
+      }
+      if (assignedAccountantId && assignedAccountantId !== me.id) {
+        notifyTargets.add(assignedAccountantId);
+      }
+      for (const targetUserId of notifyTargets) {
+        await addNotification(db, targetUserId, ntfTitle, ntfBody, 'new_report', clientReportId);
       }
     }
 
@@ -1629,7 +1983,8 @@ app.get(
     const allowed =
       me.role === 'admin' ||
       report.repId === me.id ||
-      (me.role === 'supervisor' && report.supervisorId === me.id);
+      (me.role === 'supervisor' && report.supervisorId === me.id) ||
+      (me.role === 'accountant' && report.accountantId === me.id);
 
     if (!allowed) {
       res.status(403).json({ error: 'غير مصرح بمشاهدة صور هذا التقرير.' });
@@ -1670,7 +2025,8 @@ app.get(
     const allowed =
       me.role === 'admin' ||
       report.repId === me.id ||
-      (me.role === 'supervisor' && report.supervisorId === me.id);
+      (me.role === 'supervisor' && report.supervisorId === me.id) ||
+      (me.role === 'accountant' && report.accountantId === me.id);
 
     if (!allowed) {
       res.status(403).json({ error: 'غير مصرح بالاستماع إلى ملاحظات هذا التقرير.' });
@@ -1757,7 +2113,8 @@ app.patch(
       report.repId,
       `${statusAr}: ${report.clientName}`,
       supervisorNotes ? `ملاحظة ${me.fullName}: ${supervisorNotes}` : `تمت مراجعة التقرير بواسطة ${me.fullName}.`,
-      'report_reviewed'
+      'report_reviewed',
+      reportId
     );
 
     res.json({ ok: true });

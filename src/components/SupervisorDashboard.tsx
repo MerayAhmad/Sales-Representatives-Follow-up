@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Building2,
   CheckCircle2,
+  ChevronLeft,
   Clock,
   Download,
   ExternalLink,
@@ -10,9 +11,11 @@ import {
   LayoutGrid,
   MapPin,
   Mic,
+  PauseCircle,
   RefreshCw,
   Search,
   Users,
+  X,
 } from 'lucide-react';
 import { fetchClients, fetchSupervisorTeam } from '../lib/api';
 import {
@@ -27,6 +30,7 @@ import {
   CLIENT_TYPE_LABELS,
   CURRENCY_SHORT_LABELS,
   FINANCIAL_TYPE_LABELS,
+  NO_FINANCIAL_REASON_LABELS,
   REVIEW_STATUS_LABELS,
   SYRIAN_GOVERNORATES,
   type ClientRecord,
@@ -39,11 +43,16 @@ import {
 interface SupervisorDashboardProps {
   user: UserProfile;
   isOnline: boolean;
+  refreshTick?: number;
 }
 
 type SupSection = 'reports' | 'clients' | 'geography' | 'team';
 
-export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, isOnline }) => {
+export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
+  user,
+  isOnline,
+  refreshTick = 0,
+}) => {
   const [section, setSection] = useState<SupSection>('reports');
   const [reports, setReports] = useState<VisitReport[]>([]);
   const [team, setTeam] = useState<UserProfile[]>([]);
@@ -54,6 +63,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
   const [statusFilter, setStatusFilter] = useState<'all' | ReviewStatus>('all');
   const [govFilter, setGovFilter] = useState<string>('all');
   const [supFilter, setSupFilter] = useState<string>('all');
+  const [accFilter, setAccFilter] = useState<string>('all');
   const [repFilter, setRepFilter] = useState<string>('all');
   const [clientTypeFilter, setClientTypeFilter] = useState<'all' | ClientType>('all');
   const [dateRangeFilter, setDateRangeFilter] = useState<'all' | 'today' | '7d' | '30d'>('all');
@@ -65,6 +75,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
   const [clientGovFilter, setClientGovFilter] = useState<string>('all');
 
   const [selectedReport, setSelectedReport] = useState<VisitReport | null>(null);
+  const [kpiModalMode, setKpiModalMode] = useState<'matching' | 'pending' | null>(null);
 
   const loadData = useCallback(async () => {
     if (!isOnline) {
@@ -88,7 +99,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
 
   useEffect(() => {
     loadData();
-  }, [loadData]);
+  }, [loadData, refreshTick]);
 
   const supervisorsList = useMemo(() => {
     const sups = team.filter((m) => m.role === 'supervisor');
@@ -97,6 +108,10 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
     }
     return sups;
   }, [team, user]);
+
+  const accountantsList = useMemo(() => {
+    return team.filter((m) => m.role === 'accountant');
+  }, [team]);
 
   const repsList = useMemo(() => team.filter((m) => m.role === 'rep'), [team]);
 
@@ -107,10 +122,24 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
   }, [team]);
 
   const repsForReportFilter = useMemo(() => {
-    if (supFilter === 'all') return repsList;
-    if (supFilter === 'unassigned') return repsList.filter((r) => !r.supervisorId);
-    return repsList.filter((r) => r.supervisorId === supFilter);
-  }, [repsList, supFilter]);
+    return repsList.filter((r) => {
+      if (supFilter !== 'all') {
+        if (supFilter === 'unassigned') {
+          if (r.supervisorId) return false;
+        } else if (r.supervisorId !== supFilter) {
+          return false;
+        }
+      }
+      if (accFilter !== 'all') {
+        if (accFilter === 'unassigned') {
+          if (r.accountantId) return false;
+        } else if (r.accountantId !== accFilter) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [repsList, supFilter, accFilter]);
 
   const repsForClientFilter = useMemo(() => {
     if (clientSupFilter === 'all') return repsList;
@@ -133,6 +162,13 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
           return false;
         }
       }
+      if (accFilter !== 'all') {
+        if (accFilter === 'unassigned') {
+          if (r.accountantId) return false;
+        } else if (r.accountantId !== accFilter) {
+          return false;
+        }
+      }
       if (repFilter !== 'all' && r.repId !== repFilter) return false;
       if (clientTypeFilter !== 'all' && r.clientType !== clientTypeFilter) return false;
 
@@ -150,7 +186,17 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
       }
       return true;
     });
-  }, [reports, statusFilter, govFilter, supFilter, repFilter, clientTypeFilter, dateRangeFilter, searchTerm]);
+  }, [
+    reports,
+    statusFilter,
+    govFilter,
+    supFilter,
+    accFilter,
+    repFilter,
+    clientTypeFilter,
+    dateRangeFilter,
+    searchTerm,
+  ]);
 
   const filteredClients = useMemo(() => {
     const q = clientSearch.trim().toLowerCase();
@@ -174,9 +220,14 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
     });
   }, [clients, clientSupFilter, clientRepFilter, clientCatFilter, clientGovFilter, clientSearch, repNameById]);
 
+  const pendingMatchingReports = useMemo(
+    () => filteredReports.filter((r) => r.reviewStatus === 'pending'),
+    [filteredReports]
+  );
+
   const kpis = useMemo(() => {
     const total = filteredReports.length;
-    const pending = filteredReports.filter((r) => r.reviewStatus === 'pending').length;
+    const pending = pendingMatchingReports.length;
     let totalSyp = 0;
     let totalUsd = 0;
     for (const r of filteredReports) {
@@ -185,7 +236,13 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
       else totalSyp += amount;
     }
     return { total, pending, totalSyp, totalUsd };
-  }, [filteredReports]);
+  }, [filteredReports, pendingMatchingReports]);
+
+  const kpiModalReports = useMemo(() => {
+    if (kpiModalMode === 'matching') return filteredReports;
+    if (kpiModalMode === 'pending') return pendingMatchingReports;
+    return [];
+  }, [kpiModalMode, filteredReports, pendingMatchingReports]);
 
   const governorateBreakdown = useMemo(() => {
     const map = new Map<
@@ -210,13 +267,48 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
     return Array.from(map.values()).sort((a, b) => b.count - a.count);
   }, [reports]);
 
+  const renderOutcomeSummary = (report: VisitReport) => {
+    if (report.reportCategory === 'personal_stop') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-800">
+          <PauseCircle className="h-3.5 w-3.5" />
+          <span>توقف لأسباب خاصة</span>
+        </span>
+      );
+    }
+    if (report.visitOutcomeType === 'without_financial') {
+      return (
+        <div>
+          <span className="font-semibold text-slate-800">بدون حركة مالية</span>
+          {report.noFinancialReasons && report.noFinancialReasons.length > 0 && (
+            <span className="mt-0.5 block text-[11px] text-slate-500">
+              {report.noFinancialReasons
+                .map((rs) => NO_FINANCIAL_REASON_LABELS[rs] || rs)
+                .join(' · ')}
+            </span>
+          )}
+        </div>
+      );
+    }
+    if (report.financialTypes && report.financialTypes.length > 0) {
+      return report.financialTypes
+        .map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft)
+        .join(' + ');
+    }
+    return '—';
+  };
+
   return (
     <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-6 px-4 py-6 sm:px-6 lg:flex-row">
       {/* Sidebar */}
       <aside className="w-full shrink-0 lg:w-64">
         <div className="rounded-2xl border border-slate-200 bg-white p-3">
           <p className="px-3 pb-2 pt-1 text-xs font-semibold text-slate-500">
-            لوحة مشرف المندوبين
+            {user.role === 'accountant'
+              ? 'لوحة المحاسب'
+              : user.role === 'admin'
+              ? 'لوحة التقارير المركزية'
+              : 'لوحة مشرف المندوبين'}
           </p>
           <nav className="flex flex-row gap-1 overflow-x-auto lg:flex-col">
             <button
@@ -350,24 +442,45 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
             </div>
 
             <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-              <div className="rounded-2xl border border-slate-200 bg-white p-4">
-                <p className="text-xs text-slate-500">التقارير المطابقة</p>
+              <button
+                type="button"
+                onClick={() => setKpiModalMode('matching')}
+                className="group rounded-2xl border border-slate-200 bg-white p-4 text-right transition-colors hover:border-teal-600 hover:bg-teal-50/30"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs text-slate-500">التقارير المطابقة</p>
+                  <span className="text-[11px] font-semibold text-teal-700 opacity-80 group-hover:opacity-100">
+                    عرض القائمة
+                  </span>
+                </div>
                 <p className="mt-2 font-mono-tabular text-2xl font-bold text-slate-900">
                   {kpis.total}
                 </p>
-              </div>
-              <div className="rounded-2xl border border-slate-200 bg-white p-4">
-                <p className="text-xs text-slate-500">بانتظار المراجعة</p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setKpiModalMode('pending')}
+                className="group rounded-2xl border border-slate-200 bg-white p-4 text-right transition-colors hover:border-amber-600 hover:bg-amber-50/40"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs text-slate-500">بانتظار المراجعة</p>
+                  <span className="text-[11px] font-semibold text-amber-700 opacity-80 group-hover:opacity-100">
+                    عرض القائمة
+                  </span>
+                </div>
                 <p className="mt-2 font-mono-tabular text-2xl font-bold text-amber-700">
                   {kpis.pending}
                 </p>
-              </div>
+              </button>
+
               <div className="rounded-2xl border border-slate-200 bg-white p-4">
                 <p className="text-xs text-slate-500">إجمالي الفواتير (ل.س)</p>
                 <p className="mt-2 font-mono-tabular text-xl font-bold text-teal-800 sm:text-2xl">
                   {kpis.totalSyp.toLocaleString('en-US')}
                 </p>
               </div>
+
               <div className="rounded-2xl border border-slate-200 bg-white p-4">
                 <p className="text-xs text-slate-500">إجمالي الفواتير ($)</p>
                 <p className="mt-2 font-mono-tabular text-xl font-bold text-emerald-700 sm:text-2xl">
@@ -402,33 +515,35 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                   ))}
                 </select>
 
-                <select
-                  value={supFilter}
-                  onChange={(e) => {
-                    const nextSup = e.target.value;
-                    setSupFilter(nextSup);
-                    if (repFilter !== 'all') {
-                      const selectedRep = repsList.find((r) => r.uid === repFilter);
-                      const matchesSup =
-                        nextSup === 'all' ||
-                        (nextSup === 'unassigned'
-                          ? !selectedRep?.supervisorId
-                          : selectedRep?.supervisorId === nextSup);
-                      if (!matchesSup) setRepFilter('all');
-                    }
-                  }}
-                  className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
-                >
-                  <option value="all">كل مشرفي المندوبين</option>
-                  {supervisorsList.map((s) => (
-                    <option key={s.uid} value={s.uid}>
-                      {s.fullName}
-                    </option>
-                  ))}
-                  {user.role === 'admin' && (
-                    <option value="unassigned">بدون مشرف مسؤول</option>
-                  )}
-                </select>
+                {user.role !== 'accountant' && (
+                  <select
+                    value={supFilter}
+                    onChange={(e) => {
+                      const nextSup = e.target.value;
+                      setSupFilter(nextSup);
+                      if (repFilter !== 'all') {
+                        const selectedRep = repsList.find((r) => r.uid === repFilter);
+                        const matchesSup =
+                          nextSup === 'all' ||
+                          (nextSup === 'unassigned'
+                            ? !selectedRep?.supervisorId
+                            : selectedRep?.supervisorId === nextSup);
+                        if (!matchesSup) setRepFilter('all');
+                      }
+                    }}
+                    className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+                  >
+                    <option value="all">كل مشرفي المندوبين</option>
+                    {supervisorsList.map((s) => (
+                      <option key={s.uid} value={s.uid}>
+                        {s.fullName}
+                      </option>
+                    ))}
+                    {user.role === 'admin' && (
+                      <option value="unassigned">بدون مشرف مسؤول</option>
+                    )}
+                  </select>
+                )}
 
                 <select
                   value={repFilter}
@@ -464,7 +579,6 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                       ['all', 'الكل'],
                       ['pending', 'بانتظار المراجعة'],
                       ['approved', 'معتمد'],
-                      ['follow_up', 'يحتاج متابعة'],
                     ] as const
                   ).map(([val, label]) => (
                     <button
@@ -482,18 +596,48 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                   ))}
                 </div>
 
-                <select
-                  value={clientTypeFilter}
-                  onChange={(e) => setClientTypeFilter(e.target.value as 'all' | ClientType)}
-                  className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-700 focus:border-teal-700 focus:outline-none"
-                >
-                  <option value="all">كل أنواع العملاء</option>
-                  {ACTIVE_CLIENT_TYPE_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+                <div className="flex flex-wrap items-center gap-2">
+                  {user.role === 'admin' && accountantsList.length > 0 && (
+                    <select
+                      value={accFilter}
+                      onChange={(e) => {
+                        const nextAcc = e.target.value;
+                        setAccFilter(nextAcc);
+                        if (repFilter !== 'all') {
+                          const selectedRep = repsList.find((r) => r.uid === repFilter);
+                          const matchesAcc =
+                            nextAcc === 'all' ||
+                            (nextAcc === 'unassigned'
+                              ? !selectedRep?.accountantId
+                              : selectedRep?.accountantId === nextAcc);
+                          if (!matchesAcc) setRepFilter('all');
+                        }
+                      }}
+                      className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-700 focus:border-teal-700 focus:outline-none"
+                    >
+                      <option value="all">كل المحاسبين</option>
+                      {accountantsList.map((a) => (
+                        <option key={a.uid} value={a.uid}>
+                          {a.fullName}
+                        </option>
+                      ))}
+                      <option value="unassigned">بدون محاسب مسؤول</option>
+                    </select>
+                  )}
+
+                  <select
+                    value={clientTypeFilter}
+                    onChange={(e) => setClientTypeFilter(e.target.value as 'all' | ClientType)}
+                    className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-700 focus:border-teal-700 focus:outline-none"
+                  >
+                    <option value="all">كل أنواع العملاء</option>
+                    {ACTIVE_CLIENT_TYPE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
 
@@ -523,7 +667,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                       <tr>
                         <th className="px-4 py-3">العميل والمنطقة</th>
                         <th className="px-4 py-3">المندوب</th>
-                        <th className="px-4 py-3">الحركة المالية</th>
+                        <th className="px-4 py-3">النتيجة والحركة المالية</th>
                         <th className="px-4 py-3">المرفقات</th>
                         <th className="px-4 py-3 text-left">قيمة الفاتورة</th>
                         <th className="px-4 py-3">الحالة</th>
@@ -534,6 +678,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                       {filteredReports.map((report) => {
                         const amount = report.invoiceAmount ?? report.orderValueSyp ?? 0;
                         const currency = report.invoiceCurrency || 'SYP';
+                        const isPersonalStop = report.reportCategory === 'personal_stop';
                         return (
                           <tr
                             key={report.id}
@@ -541,12 +686,20 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                             className="cursor-pointer transition-colors hover:bg-slate-50"
                           >
                             <td className="px-4 py-3.5">
-                              <p className="font-semibold text-slate-900">{report.clientName}</p>
+                              <p className="font-semibold text-slate-900">
+                                {isPersonalStop ? 'توقف لأسباب خاصة' : report.clientName}
+                              </p>
                               <p className="mt-0.5 text-xs text-slate-500">
-                                <span>{CLIENT_TYPE_LABELS[report.clientType] || report.clientType}</span>
-                                <span className="mx-1" aria-hidden="true">·</span>
+                                {!isPersonalStop && (
+                                  <>
+                                    <span>
+                                      {CLIENT_TYPE_LABELS[report.clientType] || report.clientType}
+                                    </span>
+                                    <span className="mx-1" aria-hidden="true">·</span>
+                                  </>
+                                )}
                                 <span>{report.governorate}</span>
-                                {report.area && (
+                                {!isPersonalStop && report.area && (
                                   <>
                                     <span className="mx-1" aria-hidden="true">·</span>
                                     <span>{report.area}</span>
@@ -558,11 +711,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                               {report.repName}
                             </td>
                             <td className="px-4 py-3.5 text-xs text-slate-700">
-                              {report.financialTypes && report.financialTypes.length > 0
-                                ? report.financialTypes
-                                    .map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft)
-                                    .join(' + ')
-                                : '—'}
+                              {renderOutcomeSummary(report)}
                             </td>
                             <td className="px-4 py-3.5 text-xs text-slate-600 tabular-nums">
                               <div className="flex flex-wrap items-center gap-2">
@@ -654,33 +803,35 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                 />
               </div>
 
-              <select
-                value={clientSupFilter}
-                onChange={(e) => {
-                  const nextSup = e.target.value;
-                  setClientSupFilter(nextSup);
-                  if (clientRepFilter !== 'all') {
-                    const selectedRep = repsList.find((r) => r.uid === clientRepFilter);
-                    const matchesSup =
-                      nextSup === 'all' ||
-                      (nextSup === 'unassigned'
-                        ? !selectedRep?.supervisorId
-                        : selectedRep?.supervisorId === nextSup);
-                    if (!matchesSup) setClientRepFilter('all');
-                  }
-                }}
-                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
-              >
-                <option value="all">كل مشرفي المندوبين</option>
-                {supervisorsList.map((s) => (
-                  <option key={s.uid} value={s.uid}>
-                    {s.fullName}
-                  </option>
-                ))}
-                {user.role === 'admin' && (
-                  <option value="unassigned">بدون مشرف مسؤول</option>
-                )}
-              </select>
+              {user.role !== 'accountant' && (
+                <select
+                  value={clientSupFilter}
+                  onChange={(e) => {
+                    const nextSup = e.target.value;
+                    setClientSupFilter(nextSup);
+                    if (clientRepFilter !== 'all') {
+                      const selectedRep = repsList.find((r) => r.uid === clientRepFilter);
+                      const matchesSup =
+                        nextSup === 'all' ||
+                        (nextSup === 'unassigned'
+                          ? !selectedRep?.supervisorId
+                          : selectedRep?.supervisorId === nextSup);
+                      if (!matchesSup) setClientRepFilter('all');
+                    }
+                  }}
+                  className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+                >
+                  <option value="all">كل مشرفي المندوبين</option>
+                  {supervisorsList.map((s) => (
+                    <option key={s.uid} value={s.uid}>
+                      {s.fullName}
+                    </option>
+                  ))}
+                  {user.role === 'admin' && (
+                    <option value="unassigned">بدون مشرف مسؤول</option>
+                  )}
+                </select>
+              )}
 
               <select
                 value={clientRepFilter}
@@ -750,9 +901,11 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                             </td>
                             <td className="px-4 py-3.5 text-xs font-semibold text-teal-800">
                               {repLabel}
-                              {c.supervisorName && (
+                              {(c.supervisorName || c.accountantName) && (
                                 <span className="mt-0.5 block font-normal text-slate-500">
-                                  المشرف: {c.supervisorName}
+                                  {c.supervisorName ? `المشرف: ${c.supervisorName}` : ''}
+                                  {c.supervisorName && c.accountantName ? ' · ' : ''}
+                                  {c.accountantName ? `المحاسب: ${c.accountantName}` : ''}
                                 </span>
                               )}
                             </td>
@@ -871,7 +1024,11 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                         className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
                       >
                         <div>
-                          <p className="text-sm font-semibold text-slate-900">{r.clientName}</p>
+                          <p className="text-sm font-semibold text-slate-900">
+                            {r.reportCategory === 'personal_stop'
+                              ? `توقف لأسباب خاصة (${r.repName})`
+                              : r.clientName}
+                          </p>
                           <p className="text-xs text-slate-500">
                             {r.repName} · {r.governorate}
                             {r.area ? ` · ${r.area}` : ''}
@@ -939,6 +1096,12 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                                 <span>المشرف: {member.supervisorName}</span>
                               </>
                             )}
+                            {member.accountantName && (
+                              <>
+                                <span className="mx-1.5" aria-hidden="true">·</span>
+                                <span>المحاسب: {member.accountantName}</span>
+                              </>
+                            )}
                             {member.territory && (
                               <>
                                 <span className="mx-1.5" aria-hidden="true">·</span>
@@ -981,8 +1144,106 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
         )}
       </main>
 
+      {/* Interactive KPI List Modal (التقارير المطابقة / بانتظار المراجعة) */}
+      {kpiModalMode && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-xs"
+          onClick={() => setKpiModalMode(null)}
+        >
+          <div
+            className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-6 py-4">
+              <div>
+                <h2 className="font-display text-lg font-bold text-slate-900">
+                  {kpiModalMode === 'pending'
+                    ? `التقارير بانتظار المراجعة (${kpiModalReports.length})`
+                    : `التقارير المطابقة (${kpiModalReports.length})`}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  اضغط على أي تقرير لفتح كافة التفاصيل والمرفقات الصوتية والصور
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setKpiModalMode(null)}
+                className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
+                aria-label="إغلاق القائمة"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+              {kpiModalReports.length === 0 ? (
+                <div className="p-10 text-center text-sm text-slate-500">
+                  لا توجد تقارير في هذه القائمة حالياً.
+                </div>
+              ) : (
+                kpiModalReports.map((report) => {
+                  const amount = report.invoiceAmount ?? report.orderValueSyp ?? 0;
+                  const currency = report.invoiceCurrency || 'SYP';
+                  const isPersonalStop = report.reportCategory === 'personal_stop';
+                  return (
+                    <button
+                      key={report.id}
+                      type="button"
+                      onClick={() => {
+                        setKpiModalMode(null);
+                        setSelectedReport(report);
+                      }}
+                      className="flex w-full items-center justify-between gap-4 px-6 py-4 text-right transition-colors hover:bg-slate-50"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold text-slate-900">
+                            {isPersonalStop ? 'توقف لأسباب خاصة' : report.clientName}
+                          </span>
+                          <span
+                            className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                              report.reviewStatus === 'approved'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-amber-50 text-amber-700'
+                            }`}
+                          >
+                            {REVIEW_STATUS_LABELS[report.reviewStatus]}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-500">
+                          <span>المندوب: {report.repName}</span>
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          <span>{report.governorate}</span>
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          <span className="font-mono-tabular">
+                            {new Date(report.visitedAtIso).toLocaleString('ar-SY')}
+                          </span>
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        {amount > 0 && (
+                          <span
+                            className="font-mono-tabular text-xs font-bold text-teal-800"
+                            dir="ltr"
+                          >
+                            {amount.toLocaleString('en-US')} {CURRENCY_SHORT_LABELS[currency]}
+                          </span>
+                        )}
+                        <ChevronLeft className="h-4 w-4 text-slate-400" />
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       <ReportDetailDrawer
         report={selectedReport}
+        userRole={user.role}
         onClose={() => setSelectedReport(null)}
         onUpdated={() => {
           setSelectedReport(null);

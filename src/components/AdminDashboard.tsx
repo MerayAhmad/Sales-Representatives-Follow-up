@@ -10,6 +10,7 @@ import {
   Link2,
   MapPin,
   Mic,
+  PauseCircle,
   Search,
   Settings,
   ShieldCheck,
@@ -31,6 +32,7 @@ import {
   CLIENT_TYPE_LABELS,
   CURRENCY_SHORT_LABELS,
   FINANCIAL_TYPE_LABELS,
+  NO_FINANCIAL_REASON_LABELS,
   REVIEW_STATUS_LABELS,
   ROLE_LABELS,
   STATUS_LABELS,
@@ -43,6 +45,7 @@ import {
 interface AdminDashboardProps {
   user: UserProfile;
   isOnline: boolean;
+  refreshTick?: number;
   onProfileUpdated: (updated: UserProfile) => void;
 }
 
@@ -51,6 +54,7 @@ type AdminSection = 'requests' | 'linking' | 'clients' | 'accounts' | 'reports' 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   user,
   isOnline,
+  refreshTick = 0,
   onProfileUpdated,
 }) => {
   const [section, setSection] = useState<AdminSection>('requests');
@@ -59,6 +63,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [pendingSupervisorChoice, setPendingSupervisorChoice] = useState<Record<string, string>>({});
+  const [pendingAccountantChoice, setPendingAccountantChoice] = useState<Record<string, string>>({});
   const [selectedReport, setSelectedReport] = useState<VisitReport | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -120,7 +125,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     loadAll();
-  }, [loadAll]);
+  }, [loadAll, refreshTick]);
 
   const pendingUsers = useMemo(
     () => users.filter((u) => u.status === 'pending'),
@@ -132,6 +137,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
   const allSupervisors = useMemo(
     () => users.filter((u) => u.role === 'supervisor'),
+    [users]
+  );
+  const activeAccountants = useMemo(
+    () => users.filter((u) => u.role === 'accountant' && u.status === 'active'),
+    [users]
+  );
+  const allAccountants = useMemo(
+    () => users.filter((u) => u.role === 'accountant'),
     [users]
   );
   const allReps = useMemo(() => users.filter((u) => u.role === 'rep'), [users]);
@@ -173,6 +186,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         repId: string;
         repName: string;
         supervisorName: string;
+        accountantName: string;
         clients: ClientRecord[];
       }
     >();
@@ -180,6 +194,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const repId = c.repId || 'unknown';
       const repName = c.repName || userNameById.get(repId) || 'مندوب غير محدد';
       const supervisorName = c.supervisorName || 'غير مربوط بمشرف';
+      const accountantName = c.accountantName || 'غير مربوط بمحاسب';
       const existing = map.get(repId);
       if (existing) {
         existing.clients.push(c);
@@ -188,6 +203,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           repId,
           repName,
           supervisorName,
+          accountantName,
           clients: [c],
         });
       }
@@ -214,9 +230,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const chosenSup =
         target.role === 'rep' ? pendingSupervisorChoice[target.id] || null : null;
+      const chosenAcc =
+        target.role === 'rep' ? pendingAccountantChoice[target.id] || null : null;
       await updateAdminUser(target.id, {
         status: 'active',
         supervisorId: chosenSup,
+        accountantId: chosenAcc,
       });
       setFeedbackMsg(
         `تم تفعيل حساب ${target.fullName} وإرسال إشعار الموافقة إليه بنجاح.`
@@ -254,6 +273,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadAll();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'تعذر تحديث ربط المندوب.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleLinkAccountant = async (repId: string, accountantId: string | null) => {
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(repId);
+    try {
+      await updateAdminUser(repId, { accountantId });
+      setFeedbackMsg('تم تحديث ربط المندوب بالمحاسب المسؤول بنجاح.');
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر تحديث ربط المحاسب.');
     } finally {
       setBusyUserId(null);
     }
@@ -331,7 +365,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }`}
             >
               <Link2 className="h-4 w-4 shrink-0" />
-              <span>المشرفون والمندوبون</span>
+              <span>المشرفون والمحاسبون</span>
             </button>
 
             <button
@@ -457,7 +491,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         )}
 
         {/* KPI Strip */}
-        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
             <p className="text-xs text-slate-500">طلبات بانتظار الموافقة</p>
             <p className="mt-2 font-mono-tabular text-2xl font-bold text-amber-700">
@@ -468,6 +502,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <p className="text-xs text-slate-500">المشرفون المفعّلون</p>
             <p className="mt-2 font-mono-tabular text-2xl font-bold text-teal-800">
               {activeSupervisors.length}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 bg-white p-4">
+            <p className="text-xs text-slate-500">المحاسبون المفعّلون</p>
+            <p className="mt-2 font-mono-tabular text-2xl font-bold text-teal-800">
+              {activeAccountants.length}
             </p>
           </div>
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
@@ -492,7 +532,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 طلبات إنشاء وتفعيل الحسابات
               </h1>
               <p className="mt-1 text-xs text-slate-500">
-                مراجعة طلبات المندوبين ومشرفي المندوبين وتعيين المشرف المسؤول عند القبول
+                مراجعة طلبات المندوبين ومشرفي المندوبين والمحاسبين وتعيين المشرف والمحاسب المسؤول عند القبول
               </p>
             </div>
 
@@ -507,7 +547,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   لا توجد طلبات معلقة حالياً
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
-                  عند قيام أي مندوب أو مشرف بإنشاء حساب جديد سيظهر طلبه هنا للموافقة.
+                  عند قيام أي مندوب أو مشرف أو محاسب بإنشاء حساب جديد سيظهر طلبه هنا للموافقة.
                 </p>
               </div>
             ) : (
@@ -560,23 +600,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                     <div className="mt-4 flex flex-wrap items-center gap-3">
                       {reqUser.role === 'rep' && (
-                        <select
-                          value={pendingSupervisorChoice[reqUser.id] || ''}
-                          onChange={(e) =>
-                            setPendingSupervisorChoice((prev) => ({
-                              ...prev,
-                              [reqUser.id]: e.target.value,
-                            }))
-                          }
-                          className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800 focus:border-teal-700 focus:outline-none"
-                        >
-                          <option value="">تعيين المشرف المسؤول (اختياري الآن)</option>
-                          {activeSupervisors.map((sup) => (
-                            <option key={sup.id} value={sup.id}>
-                              {sup.fullName} ({sup.governorate})
-                            </option>
-                          ))}
-                        </select>
+                        <>
+                          <select
+                            value={pendingSupervisorChoice[reqUser.id] || ''}
+                            onChange={(e) =>
+                              setPendingSupervisorChoice((prev) => ({
+                                ...prev,
+                                [reqUser.id]: e.target.value,
+                              }))
+                            }
+                            className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800 focus:border-teal-700 focus:outline-none"
+                          >
+                            <option value="">تعيين المشرف المسؤول (اختياري الآن)</option>
+                            {activeSupervisors.map((sup) => (
+                              <option key={sup.id} value={sup.id}>
+                                {sup.fullName} ({sup.governorate})
+                              </option>
+                            ))}
+                          </select>
+
+                          <select
+                            value={pendingAccountantChoice[reqUser.id] || ''}
+                            onChange={(e) =>
+                              setPendingAccountantChoice((prev) => ({
+                                ...prev,
+                                [reqUser.id]: e.target.value,
+                              }))
+                            }
+                            className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800 focus:border-teal-700 focus:outline-none"
+                          >
+                            <option value="">تعيين المحاسب المسؤول (اختياري الآن)</option>
+                            {activeAccountants.map((acc) => (
+                              <option key={acc.id} value={acc.id}>
+                                {acc.fullName} ({acc.governorate})
+                              </option>
+                            ))}
+                          </select>
+                        </>
                       )}
 
                       <button
@@ -608,73 +668,130 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* 2. Supervisors & Assigned Reps Hierarchy */}
+        {/* 2. Supervisors, Accountants & Assigned Reps Hierarchy */}
         {section === 'linking' && (
           <div className="space-y-6">
             <div>
               <h1 className="font-display text-2xl font-bold text-slate-900">
-                المشرفون والمندوبون المرتبطون بهم
+                المشرفون والمحاسبون والمندوبون المرتبطون بهم
               </h1>
               <p className="mt-1 text-xs text-slate-500">
-                عرض كافة مشرفي المندوبين والمندوبين المرتبطين بكل مشرف مع عدد عملاء وتقارير كل مندوب
+                كل مندوب يرتبط بمشرف مندوبين واحد ومحاسب واحد كحد أقصى، ويمكن لكل مشرف أو محاسب متابعة أكثر من مندوب
               </p>
             </div>
 
-            {allSupervisors.length === 0 ? (
-              <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 text-sm text-amber-900">
-                لا يوجد مشرفو مندوبين مسجلون بعد.
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {allSupervisors.map((sup) => {
-                  const assignedReps = allReps.filter((r) => r.supervisorId === sup.id);
-                  return (
-                    <div
-                      key={sup.id}
-                      className="rounded-2xl border border-slate-200 bg-white p-5"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <h3 className="font-display text-base font-bold text-slate-900">
-                            {sup.fullName}
-                          </h3>
-                          <p className="text-xs text-slate-500">
-                            @{sup.username} · {sup.governorate} · {STATUS_LABELS[sup.status]}
-                          </p>
+            <div className="space-y-3">
+              <h2 className="font-display text-sm font-bold text-slate-800">مشرفو المندوبين</h2>
+              {allSupervisors.length === 0 ? (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 text-sm text-amber-900">
+                  لا يوجد مشرفو مندوبين مسجلون بعد.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                  {allSupervisors.map((sup) => {
+                    const assignedReps = allReps.filter((r) => r.supervisorId === sup.id);
+                    return (
+                      <div
+                        key={sup.id}
+                        className="rounded-2xl border border-slate-200 bg-white p-5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <h3 className="font-display text-base font-bold text-slate-900">
+                              {sup.fullName}
+                            </h3>
+                            <p className="text-xs text-slate-500">
+                              @{sup.username} · {sup.governorate} · {STATUS_LABELS[sup.status]}
+                            </p>
+                          </div>
+                          <span className="font-mono-tabular text-xs font-bold text-teal-800">
+                            {assignedReps.length} مندوب
+                          </span>
                         </div>
-                        <span className="font-mono-tabular text-xs font-bold text-teal-800">
-                          {assignedReps.length} مندوب
-                        </span>
-                      </div>
 
-                      <div className="mt-4 border-t border-slate-100 pt-3">
-                        {assignedReps.length === 0 ? (
-                          <p className="text-xs text-slate-400">لم يُربط به مندوبون بعد.</p>
-                        ) : (
-                          <ul className="space-y-2 text-xs text-slate-700">
-                            {assignedReps.map((r) => (
-                              <li key={r.id} className="flex items-center justify-between gap-2">
-                                <span className="font-medium text-slate-800">
-                                  {r.fullName} ({r.governorate})
-                                </span>
-                                <span className="font-mono-tabular text-slate-500 shrink-0">
-                                  {r.clientCount || 0} عميل · {r.reportCount || 0} تقرير
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
+                        <div className="mt-4 border-t border-slate-100 pt-3">
+                          {assignedReps.length === 0 ? (
+                            <p className="text-xs text-slate-400">لم يُربط به مندوبون بعد.</p>
+                          ) : (
+                            <ul className="space-y-2 text-xs text-slate-700">
+                              {assignedReps.map((r) => (
+                                <li key={r.id} className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-slate-800">
+                                    {r.fullName} ({r.governorate})
+                                  </span>
+                                  <span className="font-mono-tabular text-slate-500 shrink-0">
+                                    {r.clientCount || 0} عميل · {r.reportCount || 0} تقرير
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              <h2 className="font-display text-sm font-bold text-slate-800">المحاسبون</h2>
+              {allAccountants.length === 0 ? (
+                <div className="rounded-2xl border border-slate-200 bg-white p-6 text-xs text-slate-500">
+                  لا يوجد محاسبون مسجلون في النظام بعد.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                  {allAccountants.map((acc) => {
+                    const assignedReps = allReps.filter((r) => r.accountantId === acc.id);
+                    return (
+                      <div
+                        key={acc.id}
+                        className="rounded-2xl border border-slate-200 bg-white p-5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <h3 className="font-display text-base font-bold text-slate-900">
+                              {acc.fullName}
+                            </h3>
+                            <p className="text-xs text-slate-500">
+                              @{acc.username} · {acc.governorate} · {STATUS_LABELS[acc.status]}
+                            </p>
+                          </div>
+                          <span className="font-mono-tabular text-xs font-bold text-teal-800">
+                            {assignedReps.length} مندوب
+                          </span>
+                        </div>
+
+                        <div className="mt-4 border-t border-slate-100 pt-3">
+                          {assignedReps.length === 0 ? (
+                            <p className="text-xs text-slate-400">لم يُربط به مندوبون بعد.</p>
+                          ) : (
+                            <ul className="space-y-2 text-xs text-slate-700">
+                              {assignedReps.map((r) => (
+                                <li key={r.id} className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-slate-800">
+                                    {r.fullName} ({r.governorate})
+                                  </span>
+                                  <span className="font-mono-tabular text-slate-500 shrink-0">
+                                    {r.clientCount || 0} عميل · {r.reportCount || 0} تقرير
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
               <div className="border-b border-slate-200 px-5 py-4">
                 <h2 className="font-display text-base font-bold text-slate-900">
-                  جدول تعيين المشرف لكل مندوب
+                  جدول تعيين المشرف والمحاسب لكل مندوب
                 </h2>
               </div>
               {allReps.length === 0 ? (
@@ -695,23 +812,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span className="font-mono-tabular">{rep.clientCount || 0} عميل</span>
                         </p>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <label className="text-xs text-slate-500">المشرف:</label>
-                        <select
-                          disabled={busyUserId === rep.id}
-                          value={rep.supervisorId || ''}
-                          onChange={(e) =>
-                            handleLinkSupervisor(rep.id, e.target.value || null)
-                          }
-                          className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800 focus:border-teal-700 focus:outline-none disabled:opacity-60"
-                        >
-                          <option value="">غير مربوط بمشرف</option>
-                          {activeSupervisors.map((sup) => (
-                            <option key={sup.id} value={sup.id}>
-                              {sup.fullName} ({sup.governorate})
-                            </option>
-                          ))}
-                        </select>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-2">
+                          <label className="text-xs text-slate-500">المشرف:</label>
+                          <select
+                            disabled={busyUserId === rep.id}
+                            value={rep.supervisorId || ''}
+                            onChange={(e) =>
+                              handleLinkSupervisor(rep.id, e.target.value || null)
+                            }
+                            className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800 focus:border-teal-700 focus:outline-none disabled:opacity-60"
+                          >
+                            <option value="">غير مربوط بمشرف</option>
+                            {activeSupervisors.map((sup) => (
+                              <option key={sup.id} value={sup.id}>
+                                {sup.fullName} ({sup.governorate})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <label className="text-xs text-slate-500">المحاسب:</label>
+                          <select
+                            disabled={busyUserId === rep.id}
+                            value={rep.accountantId || ''}
+                            onChange={(e) =>
+                              handleLinkAccountant(rep.id, e.target.value || null)
+                            }
+                            className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800 focus:border-teal-700 focus:outline-none disabled:opacity-60"
+                          >
+                            <option value="">غير مربوط بمحاسب</option>
+                            {activeAccountants.map((acc) => (
+                              <option key={acc.id} value={acc.id}>
+                                {acc.fullName} ({acc.governorate})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -881,7 +1019,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               المندوب: {group.repName}
                             </p>
                             <p className="mt-0.5 text-xs text-slate-500">
-                              المشرف المسؤول: {group.supervisorName}
+                              المشرف المسؤول: {group.supervisorName} · المحاسب المسؤول: {group.accountantName}
                             </p>
                           </div>
                         </div>
@@ -1004,6 +1142,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span>المشرف: {acc.supervisorName}</span>
                         </>
                       )}
+                      {acc.accountantName && (
+                        <>
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          <span>المحاسب: {acc.accountantName}</span>
+                        </>
+                      )}
                       {acc.role === 'rep' && (
                         <>
                           <span className="mx-1.5" aria-hidden="true">·</span>
@@ -1101,6 +1245,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {reports.map((r) => {
                         const amount = r.invoiceAmount ?? r.orderValueSyp ?? 0;
                         const currency = r.invoiceCurrency || 'SYP';
+                        const isPersonalStop = r.reportCategory === 'personal_stop';
                         return (
                           <tr
                             key={r.id}
@@ -1108,23 +1253,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             className="cursor-pointer transition-colors hover:bg-slate-50"
                           >
                             <td className="px-4 py-3.5">
-                              <p className="font-semibold text-slate-900">{r.clientName}</p>
+                              <p className="font-semibold text-slate-900">
+                                {isPersonalStop ? 'توقف لأسباب خاصة' : r.clientName}
+                              </p>
                               <p className="text-xs text-slate-500">
-                                {CLIENT_TYPE_LABELS[r.clientType] || r.clientType} · {r.governorate}
+                                {isPersonalStop
+                                  ? r.governorate
+                                  : `${CLIENT_TYPE_LABELS[r.clientType] || r.clientType} · ${r.governorate}`}
                               </p>
                             </td>
                             <td className="px-4 py-3.5 text-xs font-medium text-slate-800">
                               {r.repName}
                             </td>
                             <td className="px-4 py-3.5 text-xs text-slate-600">
-                              {r.supervisorName || 'غير مربوط'}
+                              <span>{r.supervisorName || 'غير مربوط'}</span>
+                              {r.accountantName && (
+                                <span className="mt-0.5 block text-[11px] text-slate-400">
+                                  المحاسب: {r.accountantName}
+                                </span>
+                              )}
                             </td>
                             <td className="px-4 py-3.5 text-xs text-slate-700">
-                              {r.financialTypes && r.financialTypes.length > 0
-                                ? r.financialTypes
-                                    .map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft)
-                                    .join(' + ')
-                                : '—'}
+                              {isPersonalStop ? (
+                                <span className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-800">
+                                  <PauseCircle className="h-3.5 w-3.5" />
+                                  <span>توقف لأسباب خاصة</span>
+                                </span>
+                              ) : r.visitOutcomeType === 'without_financial' ? (
+                                <span>
+                                  بدون حركة مالية
+                                  {r.noFinancialReasons && r.noFinancialReasons.length > 0
+                                    ? ` (${r.noFinancialReasons
+                                        .map((rs) => NO_FINANCIAL_REASON_LABELS[rs] || rs)
+                                        .join('، ')})`
+                                    : ''}
+                                </span>
+                              ) : r.financialTypes && r.financialTypes.length > 0 ? (
+                                r.financialTypes
+                                  .map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft)
+                                  .join(' + ')
+                              ) : (
+                                '—'
+                              )}
                             </td>
                             <td className="px-4 py-3.5 text-xs text-slate-600">
                               <div className="flex items-center gap-2">
@@ -1378,6 +1548,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       <ReportDetailDrawer
         report={selectedReport}
+        userRole={user.role}
         onClose={() => setSelectedReport(null)}
         onUpdated={() => {
           setSelectedReport(null);

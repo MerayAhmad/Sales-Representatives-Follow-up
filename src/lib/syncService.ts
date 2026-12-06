@@ -11,7 +11,9 @@ import {
   CLIENT_TYPE_LABELS,
   CURRENCY_LABELS,
   FINANCIAL_TYPE_LABELS,
+  NO_FINANCIAL_REASON_LABELS,
   REVIEW_STATUS_LABELS,
+  VISIT_OUTCOME_LABELS,
   VOICE_CATEGORY_LABELS,
   type ClientRecord,
   type LocalOutboxClient,
@@ -140,6 +142,9 @@ export async function syncSingleOutboxReport(
       body: JSON.stringify({
         clientReportId: report.clientReportId,
         clientId: report.clientId || '',
+        reportCategory: report.reportCategory || 'visit',
+        visitOutcomeType: report.visitOutcomeType || '',
+        noFinancialReasons: report.noFinancialReasons || [],
         governorate: report.governorate,
         area: report.area,
         clientName: report.clientName,
@@ -244,15 +249,18 @@ export function exportReportsToCsv(
 ): void {
   const headers = [
     'معرف التقرير',
-    'تاريخ الزيارة',
+    'تاريخ ووقت التسجيل',
+    'نوع النموذج',
     'اسم المندوب',
     'المشرف المسؤول',
-    'اسم العميل',
+    'المحاسب المسؤول',
+    'اسم العميل / البيان',
     'نوع العميل',
     'هاتف العميل',
     'المحافظة',
     'المدينة / القرية / الحي',
-    'نوع الحركة المالية',
+    'نتيجة الزيارة',
+    'نوع الحركة المالية / السبب',
     'قيمة الفاتورة',
     'العملة',
     'ملاحظة صوتية',
@@ -267,32 +275,53 @@ export function exportReportsToCsv(
     'تاريخ المراجعة',
   ];
 
-  const rows = reports.map((r) => [
-    r.clientReportId,
-    new Date(r.visitedAtIso).toLocaleString('ar-SY'),
-    r.repName,
-    r.supervisorName || 'غير مربوط',
-    r.clientName,
-    CLIENT_TYPE_LABELS[r.clientType] || r.clientType,
-    r.clientPhone,
-    r.governorate,
-    r.area,
-    (r.financialTypes || []).map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft).join(' + '),
-    r.invoiceAmount ?? r.orderValueSyp ?? 0,
-    CURRENCY_LABELS[r.invoiceCurrency || 'SYP'] || 'ليرة سورية',
-    r.hasVoiceNote
-      ? `${VOICE_CATEGORY_LABELS[r.voiceNoteCategory || 'both']} (${r.voiceNoteDurationSec || 0}ث)`
-      : 'لا يوجد',
-    r.hasGps ? 'نعم' : 'لا',
-    r.hasGps ? r.gpsLat.toFixed(6) : '',
-    r.hasGps ? r.gpsLng.toFixed(6) : '',
-    r.hasGps ? Math.round(r.gpsAccuracy) : '',
-    r.photoCount,
-    r.notes,
-    REVIEW_STATUS_LABELS[r.reviewStatus] || r.reviewStatus,
-    r.supervisorNotes,
-    r.reviewedAtIso ? new Date(r.reviewedAtIso).toLocaleString('ar-SY') : '',
-  ]);
+  const rows = reports.map((r) => {
+    const isPersonalStop = r.reportCategory === 'personal_stop';
+    const outcomeText = isPersonalStop
+      ? 'توقف لأسباب خاصة'
+      : r.visitOutcomeType
+      ? VISIT_OUTCOME_LABELS[r.visitOutcomeType]
+      : r.financialTypes && r.financialTypes.length > 0
+      ? VISIT_OUTCOME_LABELS.with_financial
+      : '—';
+    const detailText = isPersonalStop
+      ? 'توقف لأسباب خاصة'
+      : r.visitOutcomeType === 'without_financial'
+      ? (r.noFinancialReasons || [])
+          .map((nr) => NO_FINANCIAL_REASON_LABELS[nr] || nr)
+          .join(' + ')
+      : (r.financialTypes || []).map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft).join(' + ');
+
+    return [
+      r.clientReportId,
+      new Date(r.visitedAtIso).toLocaleString('ar-SY'),
+      isPersonalStop ? 'توقف لأسباب خاصة' : 'زيارة ميدانية',
+      r.repName,
+      r.supervisorName || 'غير مربوط',
+      r.accountantName || 'غير مربوط',
+      r.clientName,
+      isPersonalStop ? '—' : CLIENT_TYPE_LABELS[r.clientType] || r.clientType,
+      r.clientPhone,
+      r.governorate,
+      r.area,
+      outcomeText,
+      detailText,
+      r.invoiceAmount ?? r.orderValueSyp ?? 0,
+      CURRENCY_LABELS[r.invoiceCurrency || 'SYP'] || 'ليرة سورية',
+      r.hasVoiceNote
+        ? `${VOICE_CATEGORY_LABELS[r.voiceNoteCategory || 'both']} (${r.voiceNoteDurationSec || 0}ث)`
+        : 'لا يوجد',
+      r.hasGps ? 'نعم' : 'لا',
+      r.hasGps ? r.gpsLat.toFixed(6) : '',
+      r.hasGps ? r.gpsLng.toFixed(6) : '',
+      r.hasGps ? Math.round(r.gpsAccuracy) : '',
+      r.photoCount,
+      r.notes,
+      REVIEW_STATUS_LABELS[r.reviewStatus] || r.reviewStatus,
+      r.supervisorNotes,
+      r.reviewedAtIso ? new Date(r.reviewedAtIso).toLocaleString('ar-SY') : '',
+    ];
+  });
 
   const csvContent =
     '\uFEFF' +
@@ -326,6 +355,7 @@ export function exportClientsToCsv(
     'المدينة / القرية / الحي',
     'المندوب',
     'المشرف المسؤول',
+    'المحاسب المسؤول',
     'خط العرض (Lat)',
     'خط الطول (Lng)',
     'تاريخ الإضافة',
@@ -340,6 +370,7 @@ export function exportClientsToCsv(
     c.area,
     c.repName,
     c.supervisorName || 'غير مربوط',
+    c.accountantName || 'غير مربوط',
     c.hasGps ? c.gpsLat.toFixed(6) : '',
     c.hasGps ? c.gpsLng.toFixed(6) : '',
     c.createdAt ? new Date(c.createdAt).toLocaleString('ar-SY') : '',

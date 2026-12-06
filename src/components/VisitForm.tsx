@@ -29,6 +29,7 @@ import {
   CLIENT_TYPE_LABELS,
   CURRENCY_LABELS,
   FINANCIAL_TYPE_OPTIONS,
+  NO_FINANCIAL_REASON_OPTIONS,
   SYRIAN_GOVERNORATES,
   VOICE_CATEGORY_LABELS,
   type ActiveClientType,
@@ -38,7 +39,9 @@ import {
   type InvoiceCurrency,
   type LocalOutboxClient,
   type LocalOutboxReport,
+  type NoFinancialReason,
   type UserProfile,
+  type VisitOutcomeType,
   type VisitPhotoDraft,
   type VoiceNoteCategory,
   type VoiceNoteDraft,
@@ -143,7 +146,13 @@ export const VisitForm: React.FC<VisitFormProps> = ({
   const [gpsLoading, setGpsLoading] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
 
-  // 7-8: Financial Transaction Checkboxes & Invoice Value + Currency
+  // 7-8: Combo Box Outcome (زيارة مع حركة مالية vs زيارة بدون حركة مالية)
+  const [visitOutcomeType, setVisitOutcomeType] = useState<Exclude<VisitOutcomeType, ''>>(() => {
+    if (initialDraft?.visitOutcomeType === 'without_financial') return 'without_financial';
+    return 'with_financial';
+  });
+
+  // With Financial state
   const [financialTypes, setFinancialTypes] = useState<FinancialTransactionType[]>(
     initialDraft?.financialTypes || []
   );
@@ -153,6 +162,17 @@ export const VisitForm: React.FC<VisitFormProps> = ({
   const [invoiceCurrency, setInvoiceCurrency] = useState<InvoiceCurrency>(
     initialDraft?.invoiceCurrency || 'SYP'
   );
+
+  // Without Financial state
+  const [noFinancialReasons, setNoFinancialReasons] = useState<NoFinancialReason[]>(
+    initialDraft?.noFinancialReasons || []
+  );
+
+  // Photos (Invoice photos when with_financial, OR closed shop photo when shop_closed is checked)
+  const [photos, setPhotos] = useState<VisitPhotoDraft[]>(initialDraft?.photos || []);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
 
   // Voice Note (Technical or Financial) + Optional text note
   const [voiceCategory, setVoiceCategory] = useState<VoiceNoteCategory>(
@@ -170,17 +190,12 @@ export const VisitForm: React.FC<VisitFormProps> = ({
   const recordTimerRef = useRef<number | null>(null);
 
   const [notes, setNotes] = useState(initialDraft?.notes || '');
-
-  // Field Photos
-  const [photos, setPhotos] = useState<VisitPhotoDraft[]>(initialDraft?.photos || []);
-  const [photoBusy, setPhotoBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const cameraInputRef = useRef<HTMLInputElement>(null);
-  const galleryInputRef = useRef<HTMLInputElement>(null);
-
   const isLockedRegisteredClient = clientMode === 'existing' && Boolean(selectedClientId);
+  const isShopClosedChecked =
+    visitOutcomeType === 'without_financial' && noFinancialReasons.includes('shop_closed');
 
   // Cleanup active mic stream on unmount
   useEffect(() => {
@@ -257,6 +272,24 @@ export const VisitForm: React.FC<VisitFormProps> = ({
     );
   };
 
+  const toggleNoFinancialReason = (reason: NoFinancialReason) => {
+    setNoFinancialReasons((prev) => {
+      const next = prev.includes(reason)
+        ? prev.filter((item) => item !== reason)
+        : [...prev, reason];
+      if (reason === 'shop_closed' && prev.includes('shop_closed')) {
+        setPhotos([]);
+      }
+      return next;
+    });
+  };
+
+  const handleOutcomeComboChange = (nextOutcome: Exclude<VisitOutcomeType, ''>) => {
+    if (nextOutcome === visitOutcomeType) return;
+    setVisitOutcomeType(nextOutcome);
+    setPhotos([]);
+  };
+
   const stopRecording = () => {
     if (recordTimerRef.current) {
       window.clearInterval(recordTimerRef.current);
@@ -270,7 +303,11 @@ export const VisitForm: React.FC<VisitFormProps> = ({
 
   const startRecording = async () => {
     setVoiceError(null);
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+    if (
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
       setVoiceError('المتصفح الحالي لا يدعم التسجيل الصوتي المباشر. يمكنك كتابة الملاحظات أدناه.');
       return;
     }
@@ -352,12 +389,13 @@ export const VisitForm: React.FC<VisitFormProps> = ({
     }
     setPhotoBusy(true);
     setFormError(null);
+    const caption = isShopClosedChecked ? 'صورة المحل المغلق' : 'صورة الفاتورة';
     try {
       const remaining = 3 - photos.length;
       const toProcess = files.slice(0, remaining);
       const compressed: VisitPhotoDraft[] = [];
       for (const file of toProcess) {
-        const draft = await compressImageToDataUrl(file);
+        const draft = await compressImageToDataUrl(file, caption);
         compressed.push(draft);
       }
       setPhotos((prev) => [...prev, ...compressed]);
@@ -377,7 +415,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
     }
 
     if (clientMode === 'existing' && !selectedClientId) {
-      setFormError('يرجى اختيار العميل من القائمة المنسدلة أو الضغط على إضافة عميل جديد.');
+      setFormError('يرجى اختيار العميل من القائمة المنسدلة أو الضغط على عميل جديد.');
       return;
     }
 
@@ -386,12 +424,26 @@ export const VisitForm: React.FC<VisitFormProps> = ({
       return;
     }
 
-    if (mode === 'submit' && financialTypes.length === 0) {
-      setFormError('يرجى اختيار نوع الحركة المالية (فاتورة نقدي / دين / من حساب).');
-      return;
+    if (mode === 'submit') {
+      if (visitOutcomeType === 'with_financial' && financialTypes.length === 0) {
+        setFormError('يرجى اختيار نوع الحركة المالية (فاتورة نقدي / دين / من حساب).');
+        return;
+      }
+      if (visitOutcomeType === 'without_financial' && noFinancialReasons.length === 0) {
+        setFormError('يرجى اختيار أحد خيارات الزيارة بدون حركة مالية.');
+        return;
+      }
     }
 
-    const parsedAmount = Math.max(0, Number(invoiceAmount) || 0);
+    const effectiveFinancialTypes =
+      visitOutcomeType === 'with_financial' ? financialTypes : [];
+    const parsedAmount =
+      visitOutcomeType === 'with_financial' ? Math.max(0, Number(invoiceAmount) || 0) : 0;
+    const effectiveReasons =
+      visitOutcomeType === 'without_financial' ? noFinancialReasons : [];
+    const effectivePhotos =
+      visitOutcomeType === 'with_financial' || isShopClosedChecked ? photos : [];
+
     const cleanVoiceNote: VoiceNoteDraft | null = voiceNote
       ? { ...voiceNote, category: voiceCategory }
       : null;
@@ -400,7 +452,6 @@ export const VisitForm: React.FC<VisitFormProps> = ({
     try {
       let effectiveClientId = selectedClientId;
 
-      // If creating a new client with directory save enabled, persist client locally (+ sync if online)
       if (clientMode === 'new' && saveNewClientToDirectory && mode === 'submit') {
         const now = new Date().toISOString();
         const newClientId = generateClientRecordId(user.uid);
@@ -411,6 +462,8 @@ export const VisitForm: React.FC<VisitFormProps> = ({
           repName: user.fullName,
           supervisorId: user.supervisorId || null,
           supervisorName: user.supervisorName || '',
+          accountantId: user.accountantId || null,
+          accountantName: user.accountantName || '',
           clientName: clientName.trim().slice(0, 120),
           clientType,
           clientPhone: clientPhone.trim().slice(0, 30),
@@ -436,6 +489,9 @@ export const VisitForm: React.FC<VisitFormProps> = ({
       const payload: LocalOutboxReport = {
         clientReportId,
         clientId: effectiveClientId || undefined,
+        reportCategory: 'visit',
+        visitOutcomeType,
+        noFinancialReasons: effectiveReasons,
         repId: user.uid,
         repName: user.fullName,
         governorate,
@@ -443,7 +499,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         clientName: clientName.trim().slice(0, 120),
         clientType,
         clientPhone: clientPhone.trim().slice(0, 30),
-        financialTypes,
+        financialTypes: effectiveFinancialTypes,
         invoiceAmount: parsedAmount,
         invoiceCurrency,
         voiceNote: cleanVoiceNote,
@@ -452,7 +508,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         gpsLat,
         gpsLng,
         gpsAccuracy,
-        photos,
+        photos: effectivePhotos,
         visitedAtIso: resolvedVisitTime,
         syncState: targetState,
         updatedAtIso: new Date().toISOString(),
@@ -468,7 +524,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
       if (isOnline) {
         const syncedOk = await syncSingleOutboxReport(payload, user);
         if (syncedOk) {
-          onSaved('synced', 'تم إرسال التقرير ومزامنته مع لوحة المشرف بنجاح.');
+          onSaved('synced', 'تم إرسال استمارة إثبات الزيارة ومزامنتها بنجاح.');
           return;
         }
       }
@@ -484,12 +540,103 @@ export const VisitForm: React.FC<VisitFormProps> = ({
     }
   };
 
+  const renderPhotoUploadBlock = (title: string, helperText: string) => (
+    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <p className="text-sm font-semibold text-slate-900">{title}</p>
+          <p className="text-xs text-slate-500">{helperText}</p>
+        </div>
+        <span className="text-xs font-semibold text-slate-600 tabular-nums">
+          {photos.length} / 3
+        </span>
+      </div>
+
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={handlePhotoFiles}
+        className="hidden"
+      />
+      <input
+        ref={galleryInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        onChange={handlePhotoFiles}
+        className="hidden"
+      />
+
+      <div className="mt-3 flex flex-wrap gap-3">
+        <button
+          type="button"
+          disabled={photoBusy || photos.length >= 3}
+          onClick={() => cameraInputRef.current?.click()}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+        >
+          <Camera className="h-4 w-4 text-teal-700" />
+          <span>التقاط صورة بالكاميرا</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={photoBusy || photos.length >= 3}
+          onClick={() => galleryInputRef.current?.click()}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+        >
+          <ImagePlus className="h-4 w-4 text-teal-700" />
+          <span>اختيار من المعرض</span>
+        </button>
+
+        {photoBusy && (
+          <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            جاري ضغط الصورة...
+          </span>
+        )}
+      </div>
+
+      {photos.length > 0 && (
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {photos.map((photo, index) => (
+            <div
+              key={photo.id}
+              className="overflow-hidden rounded-xl border border-slate-200 bg-white"
+            >
+              <img
+                src={photo.dataUrl}
+                alt={photo.caption || `صورة مرفقة ${index + 1}`}
+                referrerPolicy="no-referrer"
+                className="h-36 w-full object-cover"
+              />
+              <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                <span className="font-mono-tabular text-slate-500">{photo.sizeKb} KB</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPhotos((prev) => prev.filter((item) => item.id !== photo.id))
+                  }
+                  className="inline-flex min-h-[36px] items-center gap-1 text-red-600 hover:text-red-700"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>حذف</span>
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
         <div>
           <h2 className="font-display text-xl font-bold text-slate-900">
-            {initialDraft ? 'تعديل نموذج الزيارة' : 'نموذج زيارة ميدانية جديد'}
+            {initialDraft ? 'تعديل استمارة الزيارة الميدانية' : 'استمارة زيارة ميدانية جديدة'}
           </h2>
           <p className="mt-1 text-xs text-slate-500">
             <span>المندوب: {user.fullName}</span>
@@ -769,7 +916,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         )}
       </section>
 
-      {/* 03. الحركة المالية وقيمة الفاتورة والعملة */}
+      {/* 03. الحركة المالية وقيمة الفاتورة (كومبو بوكس) */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <h3 className="font-display text-base font-bold text-slate-900">
           ٧ و ٨- الحركة المالية وقيمة الفاتورة
@@ -778,82 +925,149 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         <div className="mt-4 space-y-5">
           <div>
             <label className="block text-sm font-medium text-slate-800">
-              ٧- نوع الحركة المالية <span className="text-red-600">*</span>
+              اختر طبيعة الزيارة <span className="text-red-600">*</span>
             </label>
-            <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              {FINANCIAL_TYPE_OPTIONS.map((opt) => {
-                const checked = financialTypes.includes(opt.value);
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    role="checkbox"
-                    aria-checked={checked}
-                    onClick={() => toggleFinancialType(opt.value)}
-                    className={`flex min-h-[46px] items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors ${
-                      checked
-                        ? 'border-teal-700 bg-teal-50 text-teal-900'
-                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    <span>{opt.label}</span>
-                    <span
-                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
-                        checked
-                          ? 'border-teal-700 bg-teal-700 text-white'
-                          : 'border-slate-300 bg-white'
-                      }`}
-                    >
-                      {checked && <Check className="h-3.5 w-3.5" />}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            <select
+              value={visitOutcomeType}
+              onChange={(e) =>
+                handleOutcomeComboChange(e.target.value as Exclude<VisitOutcomeType, ''>)
+              }
+              className="mt-1.5 min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-900 focus:border-teal-700 focus:outline-none"
+            >
+              <option value="with_financial">زيارة مع حركة مالية</option>
+              <option value="without_financial">زيارة بدون حركة مالية</option>
+            </select>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label className="block text-sm font-medium text-slate-800">
-                ٨- قيمة الفاتورة
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={1000000000}
-                step="any"
-                inputMode="decimal"
-                value={invoiceAmount}
-                onChange={(e) => setInvoiceAmount(e.target.value)}
-                placeholder="0"
-                dir="ltr"
-                className="mt-1.5 min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-right font-mono-tabular text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-800">اختيار العملة</label>
-              <div className="mt-1.5 grid grid-cols-2 gap-2">
-                {(['SYP', 'USD'] as InvoiceCurrency[]).map((curr) => {
-                  const active = invoiceCurrency === curr;
-                  return (
-                    <button
-                      key={curr}
-                      type="button"
-                      onClick={() => setInvoiceCurrency(curr)}
-                      className={`min-h-[46px] rounded-xl border px-3 py-2 text-sm font-semibold transition-colors ${
-                        active
-                          ? 'border-teal-700 bg-teal-700 text-white'
-                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      {CURRENCY_LABELS[curr]}
-                    </button>
-                  );
-                })}
+          {visitOutcomeType === 'with_financial' ? (
+            <div className="space-y-5 border-t border-slate-100 pt-4">
+              <div>
+                <label className="block text-sm font-medium text-slate-800">
+                  نوع الحركة المالية <span className="text-red-600">*</span>
+                </label>
+                <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  {FINANCIAL_TYPE_OPTIONS.map((opt) => {
+                    const checked = financialTypes.includes(opt.value);
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        onClick={() => toggleFinancialType(opt.value)}
+                        className={`flex min-h-[46px] items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors ${
+                          checked
+                            ? 'border-teal-700 bg-teal-50 text-teal-900'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        <span
+                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
+                            checked
+                              ? 'border-teal-700 bg-teal-700 text-white'
+                              : 'border-slate-300 bg-white'
+                          }`}
+                        >
+                          {checked && <Check className="h-3.5 w-3.5" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="block text-sm font-medium text-slate-800">قيمة الفاتورة</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1000000000}
+                    step="any"
+                    inputMode="decimal"
+                    value={invoiceAmount}
+                    onChange={(e) => setInvoiceAmount(e.target.value)}
+                    placeholder="0"
+                    dir="ltr"
+                    className="mt-1.5 min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-right font-mono-tabular text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-800">اختيار العملة</label>
+                  <div className="mt-1.5 grid grid-cols-2 gap-2">
+                    {(['SYP', 'USD'] as InvoiceCurrency[]).map((curr) => {
+                      const active = invoiceCurrency === curr;
+                      return (
+                        <button
+                          key={curr}
+                          type="button"
+                          onClick={() => setInvoiceCurrency(curr)}
+                          className={`min-h-[46px] rounded-xl border px-3 py-2 text-sm font-semibold transition-colors ${
+                            active
+                              ? 'border-teal-700 bg-teal-700 text-white'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {CURRENCY_LABELS[curr]}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {renderPhotoUploadBlock(
+                'إرفاق صورة الفاتورة',
+                'يمكنك التقاط أو إرفاق حتى ٣ صور للفاتورة'
+              )}
             </div>
-          </div>
+          ) : (
+            <div className="space-y-4 border-t border-slate-100 pt-4">
+              <div>
+                <label className="block text-sm font-medium text-slate-800">
+                  اختر الحالة المناسبة <span className="text-red-600">*</span>
+                </label>
+                <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  {NO_FINANCIAL_REASON_OPTIONS.map((opt) => {
+                    const checked = noFinancialReasons.includes(opt.value);
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        onClick={() => toggleNoFinancialReason(opt.value)}
+                        className={`flex min-h-[46px] items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition-colors text-right ${
+                          checked
+                            ? 'border-teal-700 bg-teal-50 text-teal-900'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        <span
+                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
+                            checked
+                              ? 'border-teal-700 bg-teal-700 text-white'
+                              : 'border-slate-300 bg-white'
+                          }`}
+                        >
+                          {checked && <Check className="h-3.5 w-3.5" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {isShopClosedChecked &&
+                renderPhotoUploadBlock(
+                  'تصوير المحل المغلق',
+                  'يرجى التقاط صورة لواجهة المحل المغلق كإثبات للزيارة'
+                )}
+            </div>
+          )}
         </div>
       </section>
 
@@ -958,93 +1172,6 @@ export const VisitForm: React.FC<VisitFormProps> = ({
             />
           </div>
         </div>
-      </section>
-
-      {/* 05. إرفاق صور الفاتورة */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="font-display text-base font-bold text-slate-900">
-            إرفاق صور الفاتورة
-          </h3>
-          <span className="text-xs text-slate-500 tabular-nums">{photos.length} / 3</span>
-        </div>
-
-        <input
-          ref={cameraInputRef}
-          type="file"
-          accept="image/*"
-          capture="environment"
-          onChange={handlePhotoFiles}
-          className="hidden"
-        />
-        <input
-          ref={galleryInputRef}
-          type="file"
-          accept="image/*"
-          multiple
-          onChange={handlePhotoFiles}
-          className="hidden"
-        />
-
-        <div className="mt-4 flex flex-wrap gap-3">
-          <button
-            type="button"
-            disabled={photoBusy || photos.length >= 3}
-            onClick={() => cameraInputRef.current?.click()}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
-          >
-            <Camera className="h-4 w-4 text-teal-700" />
-            <span>التقاط صورة بالكاميرا</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={photoBusy || photos.length >= 3}
-            onClick={() => galleryInputRef.current?.click()}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
-          >
-            <ImagePlus className="h-4 w-4 text-teal-700" />
-            <span>اختيار من المعرض</span>
-          </button>
-
-          {photoBusy && (
-            <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              جاري ضغط الصورة...
-            </span>
-          )}
-        </div>
-
-        {photos.length > 0 && (
-          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
-            {photos.map((photo, index) => (
-              <div
-                key={photo.id}
-                className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50"
-              >
-                <img
-                  src={photo.dataUrl}
-                  alt={`صورة فاتورة ${index + 1}`}
-                  referrerPolicy="no-referrer"
-                  className="h-36 w-full object-cover"
-                />
-                <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                  <span className="font-mono-tabular text-slate-500">{photo.sizeKb} KB</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPhotos((prev) => prev.filter((item) => item.id !== photo.id))
-                    }
-                    className="inline-flex min-h-[36px] items-center gap-1 text-red-600 hover:text-red-700"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>حذف</span>
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
       </section>
 
       {formError && (
