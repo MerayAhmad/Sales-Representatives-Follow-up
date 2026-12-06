@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Building2,
   Check,
+  ChevronDown,
+  ChevronLeft,
   Download,
   FileSpreadsheet,
   LayoutGrid,
@@ -68,6 +70,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [clientRepFilter, setClientRepFilter] = useState('all');
   const [clientTypeFilter, setClientTypeFilter] = useState('all');
   const [clientGovFilter, setClientGovFilter] = useState('all');
+  const [expandedRepIds, setExpandedRepIds] = useState<Record<string, boolean>>({});
 
   // Admin own profile edit form state
   const [adminForm, setAdminForm] = useState({
@@ -133,6 +136,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
   const allReps = useMemo(() => users.filter((u) => u.role === 'rep'), [users]);
 
+  const userNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const u of users) map.set(u.id, u.fullName);
+    return map;
+  }, [users]);
+
+  const repsForClientFilter = useMemo(() => {
+    if (clientSupFilter === 'all') return allReps;
+    if (clientSupFilter === 'unassigned') return allReps.filter((r) => !r.supervisorId);
+    return allReps.filter((r) => r.supervisorId === clientSupFilter);
+  }, [allReps, clientSupFilter]);
+
   const filteredClients = useMemo(() => {
     const q = clientSearch.trim().toLowerCase();
     return clients.filter((c) => {
@@ -143,12 +158,54 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (clientTypeFilter !== 'all' && c.clientType !== clientTypeFilter) return false;
       if (clientGovFilter !== 'all' && c.governorate !== clientGovFilter) return false;
       if (q) {
-        const hay = `${c.clientName} ${c.clientPhone} ${c.repName} ${c.supervisorName || ''} ${c.governorate} ${c.area}`.toLowerCase();
+        const repLabel = c.repName || userNameById.get(c.repId) || '';
+        const hay = `${c.clientName} ${c.clientPhone} ${repLabel} ${c.supervisorName || ''} ${c.governorate} ${c.area}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [clients, clientSupFilter, clientRepFilter, clientTypeFilter, clientGovFilter, clientSearch]);
+  }, [clients, clientSupFilter, clientRepFilter, clientTypeFilter, clientGovFilter, clientSearch, userNameById]);
+
+  const groupedClientsByRep = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        repId: string;
+        repName: string;
+        supervisorName: string;
+        clients: ClientRecord[];
+      }
+    >();
+    for (const c of filteredClients) {
+      const repId = c.repId || 'unknown';
+      const repName = c.repName || userNameById.get(repId) || 'مندوب غير محدد';
+      const supervisorName = c.supervisorName || 'غير مربوط بمشرف';
+      const existing = map.get(repId);
+      if (existing) {
+        existing.clients.push(c);
+      } else {
+        map.set(repId, {
+          repId,
+          repName,
+          supervisorName,
+          clients: [c],
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.repName.localeCompare(b.repName, 'ar'));
+  }, [filteredClients, userNameById]);
+
+  const toggleRepGroup = (repId: string) => {
+    setExpandedRepIds((prev) => ({ ...prev, [repId]: !prev[repId] }));
+  };
+
+  const setAllRepGroupsExpanded = (expand: boolean) => {
+    const next: Record<string, boolean> = {};
+    for (const grp of groupedClientsByRep) {
+      next[grp.repId] = expand;
+    }
+    setExpandedRepIds(next);
+  };
 
   const handleApprovePending = async (target: UserProfile) => {
     setActionError(null);
@@ -701,7 +758,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <select
                 value={clientSupFilter}
-                onChange={(e) => setClientSupFilter(e.target.value)}
+                onChange={(e) => {
+                  const nextSup = e.target.value;
+                  setClientSupFilter(nextSup);
+                  if (clientRepFilter !== 'all') {
+                    const selectedRep = allReps.find((r) => r.id === clientRepFilter);
+                    const matchesSup =
+                      nextSup === 'all' ||
+                      (nextSup === 'unassigned'
+                        ? !selectedRep?.supervisorId
+                        : selectedRep?.supervisorId === nextSup);
+                    if (!matchesSup) setClientRepFilter('all');
+                  }
+                }}
                 className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
               >
                 <option value="all">كل المشرفين</option>
@@ -719,7 +788,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
               >
                 <option value="all">كل المندوبين</option>
-                {allReps.map((r) => (
+                {repsForClientFilter.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.fullName}
                   </option>
@@ -753,69 +822,149 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </select>
             </div>
 
-            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
-              {filteredClients.length === 0 ? (
-                <p className="p-8 text-center text-sm text-slate-500">
-                  لا يوجد عملاء مطابقون للتصفية الحالية.
-                </p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[840px] text-right text-sm">
-                    <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                      <tr>
-                        <th className="px-4 py-3">اسم العميل</th>
-                        <th className="px-4 py-3">النوع</th>
-                        <th className="px-4 py-3">الهاتف</th>
-                        <th className="px-4 py-3">المحافظة والمنطقة</th>
-                        <th className="px-4 py-3">المندوب</th>
-                        <th className="px-4 py-3">المشرف المسؤول</th>
-                        <th className="px-4 py-3">GPS</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {filteredClients.map((c) => (
-                        <tr key={c.id} className="hover:bg-slate-50">
-                          <td className="px-4 py-3.5 font-semibold text-slate-900">
-                            {c.clientName}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs font-medium text-slate-700">
-                            {CLIENT_TYPE_LABELS[c.clientType] || c.clientType}
-                          </td>
-                          <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-700" dir="ltr">
-                            {c.clientPhone || '—'}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs text-slate-600">
-                            {c.governorate}
-                            {c.area ? ` · ${c.area}` : ''}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs font-medium text-teal-800">
-                            {c.repName}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs text-slate-600">
-                            {c.supervisorName || 'غير مربوط'}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs">
-                            {c.hasGps ? (
-                              <a
-                                href={`https://maps.google.com/?q=${c.gpsLat},${c.gpsLng}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 font-medium text-teal-700 hover:underline"
-                              >
-                                <MapPin className="h-3.5 w-3.5" />
-                                <span>خريطة</span>
-                              </a>
-                            ) : (
-                              <span className="text-slate-400">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+            {groupedClientsByRep.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <span>
+                  مصنّف حسب المندوبين ({groupedClientsByRep.length} مندوب · {filteredClients.length} عميل) — اضغط على اسم المندوب لفتح أو طي عملائه
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAllRepGroupsExpanded(true)}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    فتح الكل
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllRepGroupsExpanded(false)}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    طي الكل
+                  </button>
                 </div>
-              )}
-            </div>
+              </div>
+            )}
+
+            {groupedClientsByRep.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                لا يوجد عملاء مطابقون للتصفية الحالية.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {groupedClientsByRep.map((group) => {
+                  const isAutoExpanded =
+                    Boolean(clientSearch.trim()) || clientRepFilter !== 'all';
+                  const isOpen = isAutoExpanded || Boolean(expandedRepIds[group.repId]);
+
+                  return (
+                    <div
+                      key={group.repId}
+                      className="overflow-hidden rounded-2xl border border-slate-200 bg-white"
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={isOpen}
+                        onClick={() => toggleRepGroup(group.repId)}
+                        className="flex min-h-[56px] w-full items-center justify-between gap-4 px-5 py-3.5 text-right transition-colors hover:bg-slate-50"
+                      >
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-teal-50 text-teal-700 shrink-0">
+                            {isOpen ? (
+                              <ChevronDown className="h-4 w-4" />
+                            ) : (
+                              <ChevronLeft className="h-4 w-4" />
+                            )}
+                          </span>
+                          <div>
+                            <p className="text-sm font-bold text-slate-900">
+                              المندوب: {group.repName}
+                            </p>
+                            <p className="mt-0.5 text-xs text-slate-500">
+                              المشرف المسؤول: {group.supervisorName}
+                            </p>
+                          </div>
+                        </div>
+
+                        <span className="font-mono-tabular rounded-xl border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-bold text-teal-800 whitespace-nowrap shrink-0">
+                          {group.clients.length} عميل
+                        </span>
+                      </button>
+
+                      {isOpen && (
+                        <div className="border-t border-slate-200">
+                          <div className="overflow-x-auto">
+                            <table className="w-full min-w-[780px] text-right text-sm">
+                              <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                                <tr>
+                                  <th className="px-4 py-3">اسم العميل والمندوب</th>
+                                  <th className="px-4 py-3">النوع</th>
+                                  <th className="px-4 py-3">الهاتف</th>
+                                  <th className="px-4 py-3">المحافظة والمنطقة</th>
+                                  <th className="px-4 py-3">المشرف المسؤول</th>
+                                  <th className="px-4 py-3">GPS</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {group.clients.map((c) => {
+                                  const repLabel =
+                                    c.repName || userNameById.get(c.repId) || group.repName;
+                                  return (
+                                    <tr key={c.id} className="hover:bg-slate-50">
+                                      <td className="px-4 py-3.5">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <span className="font-semibold text-slate-900">
+                                            {c.clientName}
+                                          </span>
+                                          <span className="rounded-lg bg-teal-50 px-2 py-0.5 text-xs font-medium text-teal-800">
+                                            المندوب: {repLabel}
+                                          </span>
+                                        </div>
+                                      </td>
+                                      <td className="px-4 py-3.5 text-xs font-medium text-slate-700">
+                                        {CLIENT_TYPE_LABELS[c.clientType] || c.clientType}
+                                      </td>
+                                      <td
+                                        className="px-4 py-3.5 font-mono-tabular text-xs text-slate-700"
+                                        dir="ltr"
+                                      >
+                                        {c.clientPhone || '—'}
+                                      </td>
+                                      <td className="px-4 py-3.5 text-xs text-slate-600">
+                                        {c.governorate}
+                                        {c.area ? ` · ${c.area}` : ''}
+                                      </td>
+                                      <td className="px-4 py-3.5 text-xs text-slate-600">
+                                        {c.supervisorName || 'غير مربوط'}
+                                      </td>
+                                      <td className="px-4 py-3.5 text-xs">
+                                        {c.hasGps ? (
+                                          <a
+                                            href={`https://maps.google.com/?q=${c.gpsLat},${c.gpsLng}`}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="inline-flex items-center gap-1 font-medium text-teal-700 hover:underline"
+                                          >
+                                            <MapPin className="h-3.5 w-3.5" />
+                                            <span>خريطة</span>
+                                          </a>
+                                        ) : (
+                                          <span className="text-slate-400">—</span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

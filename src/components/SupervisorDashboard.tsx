@@ -53,11 +53,13 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | ReviewStatus>('all');
   const [govFilter, setGovFilter] = useState<string>('all');
+  const [supFilter, setSupFilter] = useState<string>('all');
   const [repFilter, setRepFilter] = useState<string>('all');
   const [clientTypeFilter, setClientTypeFilter] = useState<'all' | ClientType>('all');
   const [dateRangeFilter, setDateRangeFilter] = useState<'all' | 'today' | '7d' | '30d'>('all');
 
   const [clientSearch, setClientSearch] = useState('');
+  const [clientSupFilter, setClientSupFilter] = useState<string>('all');
   const [clientRepFilter, setClientRepFilter] = useState<string>('all');
   const [clientCatFilter, setClientCatFilter] = useState<string>('all');
   const [clientGovFilter, setClientGovFilter] = useState<string>('all');
@@ -88,6 +90,34 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
     loadData();
   }, [loadData]);
 
+  const supervisorsList = useMemo(() => {
+    const sups = team.filter((m) => m.role === 'supervisor');
+    if (sups.length === 0 && user.role === 'supervisor') {
+      return [user];
+    }
+    return sups;
+  }, [team, user]);
+
+  const repsList = useMemo(() => team.filter((m) => m.role === 'rep'), [team]);
+
+  const repNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of team) map.set(m.uid, m.fullName);
+    return map;
+  }, [team]);
+
+  const repsForReportFilter = useMemo(() => {
+    if (supFilter === 'all') return repsList;
+    if (supFilter === 'unassigned') return repsList.filter((r) => !r.supervisorId);
+    return repsList.filter((r) => r.supervisorId === supFilter);
+  }, [repsList, supFilter]);
+
+  const repsForClientFilter = useMemo(() => {
+    if (clientSupFilter === 'all') return repsList;
+    if (clientSupFilter === 'unassigned') return repsList.filter((r) => !r.supervisorId);
+    return repsList.filter((r) => r.supervisorId === clientSupFilter);
+  }, [repsList, clientSupFilter]);
+
   const filteredReports = useMemo(() => {
     const now = Date.now();
     const todayStr = new Date().toISOString().slice(0, 10);
@@ -96,6 +126,13 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
     return reports.filter((r) => {
       if (statusFilter !== 'all' && r.reviewStatus !== statusFilter) return false;
       if (govFilter !== 'all' && r.governorate !== govFilter) return false;
+      if (supFilter !== 'all') {
+        if (supFilter === 'unassigned') {
+          if (r.supervisorId) return false;
+        } else if (r.supervisorId !== supFilter) {
+          return false;
+        }
+      }
       if (repFilter !== 'all' && r.repId !== repFilter) return false;
       if (clientTypeFilter !== 'all' && r.clientType !== clientTypeFilter) return false;
 
@@ -113,21 +150,29 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
       }
       return true;
     });
-  }, [reports, statusFilter, govFilter, repFilter, clientTypeFilter, dateRangeFilter, searchTerm]);
+  }, [reports, statusFilter, govFilter, supFilter, repFilter, clientTypeFilter, dateRangeFilter, searchTerm]);
 
   const filteredClients = useMemo(() => {
     const q = clientSearch.trim().toLowerCase();
     return clients.filter((c) => {
+      if (clientSupFilter !== 'all') {
+        if (clientSupFilter === 'unassigned') {
+          if (c.supervisorId) return false;
+        } else if (c.supervisorId !== clientSupFilter) {
+          return false;
+        }
+      }
       if (clientRepFilter !== 'all' && c.repId !== clientRepFilter) return false;
       if (clientCatFilter !== 'all' && c.clientType !== clientCatFilter) return false;
       if (clientGovFilter !== 'all' && c.governorate !== clientGovFilter) return false;
       if (q) {
-        const hay = `${c.clientName} ${c.clientPhone} ${c.repName} ${c.governorate} ${c.area}`.toLowerCase();
+        const repLabel = c.repName || repNameById.get(c.repId) || '';
+        const hay = `${c.clientName} ${c.clientPhone} ${repLabel} ${c.governorate} ${c.area}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [clients, clientRepFilter, clientCatFilter, clientGovFilter, clientSearch]);
+  }, [clients, clientSupFilter, clientRepFilter, clientCatFilter, clientGovFilter, clientSearch, repNameById]);
 
   const kpis = useMemo(() => {
     const total = filteredReports.length;
@@ -223,7 +268,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
               }`}
             >
               <Users className="h-4 w-4 shrink-0" />
-              <span>فريق مندوبيّ ({team.length})</span>
+              <span>فريق مندوبيّ ({repsList.length})</span>
             </button>
           </nav>
 
@@ -332,7 +377,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
             </div>
 
             <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-6">
                 <div className="relative xl:col-span-2">
                   <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                   <input
@@ -358,12 +403,40 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                 </select>
 
                 <select
+                  value={supFilter}
+                  onChange={(e) => {
+                    const nextSup = e.target.value;
+                    setSupFilter(nextSup);
+                    if (repFilter !== 'all') {
+                      const selectedRep = repsList.find((r) => r.uid === repFilter);
+                      const matchesSup =
+                        nextSup === 'all' ||
+                        (nextSup === 'unassigned'
+                          ? !selectedRep?.supervisorId
+                          : selectedRep?.supervisorId === nextSup);
+                      if (!matchesSup) setRepFilter('all');
+                    }
+                  }}
+                  className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+                >
+                  <option value="all">كل مشرفي المندوبين</option>
+                  {supervisorsList.map((s) => (
+                    <option key={s.uid} value={s.uid}>
+                      {s.fullName}
+                    </option>
+                  ))}
+                  {user.role === 'admin' && (
+                    <option value="unassigned">بدون مشرف مسؤول</option>
+                  )}
+                </select>
+
+                <select
                   value={repFilter}
                   onChange={(e) => setRepFilter(e.target.value)}
                   className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
                 >
-                  <option value="all">كل مندوبي الفريق</option>
-                  {team.map((m) => (
+                  <option value="all">كل المندوبين</option>
+                  {repsForReportFilter.map((m) => (
                     <option key={m.uid} value={m.uid}>
                       {m.fullName}
                     </option>
@@ -569,7 +642,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
               </button>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 md:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 md:grid-cols-2 xl:grid-cols-5">
               <div className="relative">
                 <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
@@ -582,12 +655,40 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
               </div>
 
               <select
+                value={clientSupFilter}
+                onChange={(e) => {
+                  const nextSup = e.target.value;
+                  setClientSupFilter(nextSup);
+                  if (clientRepFilter !== 'all') {
+                    const selectedRep = repsList.find((r) => r.uid === clientRepFilter);
+                    const matchesSup =
+                      nextSup === 'all' ||
+                      (nextSup === 'unassigned'
+                        ? !selectedRep?.supervisorId
+                        : selectedRep?.supervisorId === nextSup);
+                    if (!matchesSup) setClientRepFilter('all');
+                  }
+                }}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل مشرفي المندوبين</option>
+                {supervisorsList.map((s) => (
+                  <option key={s.uid} value={s.uid}>
+                    {s.fullName}
+                  </option>
+                ))}
+                {user.role === 'admin' && (
+                  <option value="unassigned">بدون مشرف مسؤول</option>
+                )}
+              </select>
+
+              <select
                 value={clientRepFilter}
                 onChange={(e) => setClientRepFilter(e.target.value)}
                 className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
               >
                 <option value="all">كل المندوبين</option>
-                {team.map((m) => (
+                {repsForClientFilter.map((m) => (
                   <option key={m.uid} value={m.uid}>
                     {m.fullName}
                   </option>
@@ -628,53 +729,61 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                 </p>
               ) : (
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[780px] text-right text-sm">
+                  <table className="w-full min-w-[820px] text-right text-sm">
                     <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                       <tr>
                         <th className="px-4 py-3">اسم العميل</th>
+                        <th className="px-4 py-3">المندوب الخاص بالعميل</th>
                         <th className="px-4 py-3">النوع</th>
                         <th className="px-4 py-3">الهاتف</th>
                         <th className="px-4 py-3">المحافظة والمنطقة</th>
-                        <th className="px-4 py-3">المندوب</th>
                         <th className="px-4 py-3">GPS</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredClients.map((c) => (
-                        <tr key={c.id} className="hover:bg-slate-50">
-                          <td className="px-4 py-3.5 font-semibold text-slate-900">
-                            {c.clientName}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs font-medium text-slate-700">
-                            {CLIENT_TYPE_LABELS[c.clientType] || c.clientType}
-                          </td>
-                          <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-700" dir="ltr">
-                            {c.clientPhone || '—'}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs text-slate-600">
-                            {c.governorate}
-                            {c.area ? ` · ${c.area}` : ''}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs font-medium text-teal-800">
-                            {c.repName}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs">
-                            {c.hasGps ? (
-                              <a
-                                href={`https://maps.google.com/?q=${c.gpsLat},${c.gpsLng}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 font-medium text-teal-700 hover:underline"
-                              >
-                                <MapPin className="h-3.5 w-3.5" />
-                                <span>خريطة</span>
-                              </a>
-                            ) : (
-                              <span className="text-slate-400">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                      {filteredClients.map((c) => {
+                        const repLabel = c.repName || repNameById.get(c.repId) || 'غير محدد';
+                        return (
+                          <tr key={c.id} className="hover:bg-slate-50">
+                            <td className="px-4 py-3.5 font-semibold text-slate-900">
+                              {c.clientName}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs font-semibold text-teal-800">
+                              {repLabel}
+                              {c.supervisorName && (
+                                <span className="mt-0.5 block font-normal text-slate-500">
+                                  المشرف: {c.supervisorName}
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs font-medium text-slate-700">
+                              {CLIENT_TYPE_LABELS[c.clientType] || c.clientType}
+                            </td>
+                            <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-700" dir="ltr">
+                              {c.clientPhone || '—'}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs text-slate-600">
+                              {c.governorate}
+                              {c.area ? ` · ${c.area}` : ''}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs">
+                              {c.hasGps ? (
+                                <a
+                                  href={`https://maps.google.com/?q=${c.gpsLat},${c.gpsLng}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 font-medium text-teal-700 hover:underline"
+                                >
+                                  <MapPin className="h-3.5 w-3.5" />
+                                  <span>خريطة</span>
+                                </a>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -802,13 +911,13 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
             </div>
 
             <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
-              {team.length === 0 ? (
+              {repsList.length === 0 ? (
                 <p className="p-8 text-center text-sm text-slate-600">
                   لم يقم مدير النظام بربط مندوبين بحسابك بعد.
                 </p>
               ) : (
                 <div className="divide-y divide-slate-100">
-                  {team.map((member) => {
+                  {repsList.map((member) => {
                     const memberReports = reports.filter((r) => r.repId === member.uid).length;
                     const memberClients = clients.filter((c) => c.repId === member.uid).length;
                     return (
@@ -824,6 +933,12 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ user, 
                             </span>
                             <span className="mx-1.5" aria-hidden="true">·</span>
                             <span>{member.governorate}</span>
+                            {member.supervisorName && (
+                              <>
+                                <span className="mx-1.5" aria-hidden="true">·</span>
+                                <span>المشرف: {member.supervisorName}</span>
+                              </>
+                            )}
                             {member.territory && (
                               <>
                                 <span className="mx-1.5" aria-hidden="true">·</span>
