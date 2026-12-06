@@ -128,9 +128,16 @@ function AppShell() {
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-4 px-4 sm:px-6">
-          <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 sm:text-lg">
-            أكبيطرة الميداني
-          </span>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <img
+              src="/assets/aistudio/_______7d4fc6a7.JPG"
+              alt="ACDIVET"
+              className="h-7 w-auto object-contain sm:h-8"
+            />
+            <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap sm:text-lg">
+              أكبيطرة الميداني
+            </span>
+          </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             <NotificationsPanel

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Check,
+  Clock,
   Crosshair,
   ExternalLink,
   ImagePlus,
@@ -133,19 +134,12 @@ export const VisitForm: React.FC<VisitFormProps> = ({
     initialSelectedClientObj?.area || initialDraft?.area || ''
   );
 
-  // 6: GPS
-  const [hasGps, setHasGps] = useState(
-    initialDraft?.hasGps ?? initialSelectedClientObj?.hasGps ?? false
-  );
-  const [gpsLat, setGpsLat] = useState<number>(
-    initialDraft?.gpsLat ?? initialSelectedClientObj?.gpsLat ?? 0
-  );
-  const [gpsLng, setGpsLng] = useState<number>(
-    initialDraft?.gpsLng ?? initialSelectedClientObj?.gpsLng ?? 0
-  );
-  const [gpsAccuracy, setGpsAccuracy] = useState<number>(
-    initialDraft?.gpsAccuracy ?? initialSelectedClientObj?.gpsAccuracy ?? 0
-  );
+  // 6: GPS & Visit Timestamp (captured during the visit only)
+  const [hasGps, setHasGps] = useState(initialDraft?.hasGps ?? false);
+  const [gpsLat, setGpsLat] = useState<number>(initialDraft?.gpsLat ?? 0);
+  const [gpsLng, setGpsLng] = useState<number>(initialDraft?.gpsLng ?? 0);
+  const [gpsAccuracy, setGpsAccuracy] = useState<number>(initialDraft?.gpsAccuracy ?? 0);
+  const [visitedAtIso, setVisitedAtIso] = useState<string>(initialDraft?.visitedAtIso || '');
   const [gpsLoading, setGpsLoading] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
 
@@ -207,12 +201,6 @@ export const VisitForm: React.FC<VisitFormProps> = ({
     setClientPhone(chosen.clientPhone || '');
     setGovernorate(chosen.governorate || user.governorate || SYRIAN_GOVERNORATES[0]);
     setArea(chosen.area || '');
-    if (chosen.hasGps) {
-      setHasGps(true);
-      setGpsLat(chosen.gpsLat);
-      setGpsLng(chosen.gpsLng);
-      setGpsAccuracy(chosen.gpsAccuracy);
-    }
   };
 
   const switchToNewClientMode = () => {
@@ -246,6 +234,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         setGpsLat(Number(pos.coords.latitude.toFixed(6)));
         setGpsLng(Number(pos.coords.longitude.toFixed(6)));
         setGpsAccuracy(Math.round(pos.coords.accuracy || 0));
+        setVisitedAtIso(new Date().toISOString());
         setGpsLoading(false);
       },
       (err) => {
@@ -427,10 +416,10 @@ export const VisitForm: React.FC<VisitFormProps> = ({
           clientPhone: clientPhone.trim().slice(0, 30),
           governorate,
           area: area.trim().slice(0, 100),
-          hasGps,
-          gpsLat,
-          gpsLng,
-          gpsAccuracy,
+          hasGps: false,
+          gpsLat: 0,
+          gpsLng: 0,
+          gpsAccuracy: 0,
           createdAt: now,
           updatedAt: now,
           syncState: 'pending_sync',
@@ -443,6 +432,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
       }
 
       const targetState = mode === 'draft' ? 'draft' : 'pending_sync';
+      const resolvedVisitTime = visitedAtIso || new Date().toISOString();
       const payload: LocalOutboxReport = {
         clientReportId,
         clientId: effectiveClientId || undefined,
@@ -463,7 +453,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         gpsLng,
         gpsAccuracy,
         photos,
-        visitedAtIso: initialDraft?.visitedAtIso || new Date().toISOString(),
+        visitedAtIso: resolvedVisitTime,
         syncState: targetState,
         updatedAtIso: new Date().toISOString(),
       };
@@ -728,32 +718,46 @@ export const VisitForm: React.FC<VisitFormProps> = ({
             )}
             <span>
               {gpsLoading
-                ? 'جاري التقاط الإحداثيات...'
+                ? 'جاري تحديد الموقع والوقت...'
                 : hasGps
-                ? 'تحديث إحداثيات GPS'
-                : 'التقاط الموقع الحالي (GPS)'}
+                ? 'تحديث الموقع والوقت (GPS)'
+                : 'تسجيل الموقع الجغرافي (GPS)'}
             </span>
           </button>
 
           {hasGps && (
-            <div className="flex flex-1 flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50/70 px-4 py-2.5 text-xs">
-              <div className="flex items-center gap-2 text-teal-900">
-                <MapPin className="h-4 w-4 text-teal-700 shrink-0" />
-                <span className="font-mono-tabular font-semibold" dir="ltr">
-                  {gpsLat.toFixed(6)}, {gpsLng.toFixed(6)}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">دقة ±{gpsAccuracy} م</span>
+            <div className="flex flex-1 flex-col gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-4 py-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-teal-900">
+                  <MapPin className="h-4 w-4 text-teal-700 shrink-0" />
+                  <span className="font-mono-tabular font-semibold" dir="ltr">
+                    {gpsLat.toFixed(6)}, {gpsLng.toFixed(6)}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">دقة ±{gpsAccuracy} م</span>
+                </div>
+                <a
+                  href={`https://maps.google.com/?q=${gpsLat},${gpsLng}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-teal-800 underline underline-offset-2"
+                >
+                  <span>معاينة</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
               </div>
-              <a
-                href={`https://maps.google.com/?q=${gpsLat},${gpsLng}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-medium text-teal-800 underline underline-offset-2"
-              >
-                <span>معاينة</span>
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
+              {visitedAtIso && (
+                <div className="flex items-center gap-2 border-t border-teal-200/70 pt-2 text-teal-900">
+                  <Clock className="h-3.5 w-3.5 text-teal-700 shrink-0" />
+                  <span className="font-semibold">وقت وتاريخ الزيارة:</span>
+                  <span className="font-mono-tabular">
+                    {new Date(visitedAtIso).toLocaleString('ar-SY', {
+                      dateStyle: 'medium',
+                      timeStyle: 'short',
+                    })}
+                  </span>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -956,11 +960,11 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         </div>
       </section>
 
-      {/* 05. الصور الميدانية الاختيارية */}
+      {/* 05. إرفاق صور الفاتورة */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-display text-base font-bold text-slate-900">
-            صور ميدانية اختيارية (حتى ٣ صور)
+            إرفاق صور الفاتورة
           </h3>
           <span className="text-xs text-slate-500 tabular-nums">{photos.length} / 3</span>
         </div>
@@ -1020,7 +1024,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
               >
                 <img
                   src={photo.dataUrl}
-                  alt={`صورة زيارة ${index + 1}`}
+                  alt={`صورة فاتورة ${index + 1}`}
                   referrerPolicy="no-referrer"
                   className="h-36 w-full object-cover"
                 />

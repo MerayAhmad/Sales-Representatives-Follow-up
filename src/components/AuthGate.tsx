@@ -155,9 +155,16 @@ export const AuthGate: React.FC<AuthGateProps> = ({ isOnline, initialNotice, onA
     <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
       <header className="border-b border-slate-200 bg-white">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-8 px-4 sm:px-6">
-          <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            أكبيطرة الميداني
-          </span>
+          <div className="flex items-center gap-3 shrink-0">
+            <img
+              src="/assets/aistudio/_______7d4fc6a7.JPG"
+              alt="ACDIVET"
+              className="h-8 w-auto object-contain"
+            />
+            <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+              أكبيطرة الميداني
+            </span>
+          </div>
           <div className="flex items-center gap-3 shrink-0">
             <PWAInstallButton />
           </div>

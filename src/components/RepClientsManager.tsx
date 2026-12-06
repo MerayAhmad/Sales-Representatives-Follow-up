@@ -2,7 +2,6 @@ import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
-  Crosshair,
   Loader2,
   MapPin,
   Plus,
@@ -49,12 +48,6 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
   const [clientPhone, setClientPhone] = useState('');
   const [governorate, setGovernorate] = useState(user.governorate || SYRIAN_GOVERNORATES[0]);
   const [area, setArea] = useState('');
-  const [hasGps, setHasGps] = useState(false);
-  const [gpsLat, setGpsLat] = useState(0);
-  const [gpsLng, setGpsLng] = useState(0);
-  const [gpsAccuracy, setGpsAccuracy] = useState(0);
-  const [gpsLoading, setGpsLoading] = useState(false);
-  const [gpsError, setGpsError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -70,29 +63,6 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
       return true;
     });
   }, [clients, search, typeFilter]);
-
-  const captureGps = () => {
-    if (!navigator.geolocation) {
-      setGpsError('الجهاز لا يدعم تحديد الموقع الجغرافي.');
-      return;
-    }
-    setGpsLoading(true);
-    setGpsError(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setHasGps(true);
-        setGpsLat(Number(pos.coords.latitude.toFixed(6)));
-        setGpsLng(Number(pos.coords.longitude.toFixed(6)));
-        setGpsAccuracy(Math.round(pos.coords.accuracy || 0));
-        setGpsLoading(false);
-      },
-      () => {
-        setGpsLoading(false);
-        setGpsError('تعذر التقاط إحداثيات GPS حالياً. يمكنك المتابعة وحفظ العميل بدونها.');
-      },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 }
-    );
-  };
 
   const handleAddClient = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -118,10 +88,10 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
         clientPhone: clientPhone.trim().slice(0, 30),
         governorate,
         area: area.trim().slice(0, 100),
-        hasGps,
-        gpsLat,
-        gpsLng,
-        gpsAccuracy,
+        hasGps: false,
+        gpsLat: 0,
+        gpsLng: 0,
+        gpsAccuracy: 0,
         createdAt: now,
         updatedAt: now,
         syncState: 'pending_sync',
@@ -139,10 +109,6 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
       setClientName('');
       setClientPhone('');
       setArea('');
-      setHasGps(false);
-      setGpsLat(0);
-      setGpsLng(0);
-      setGpsAccuracy(0);
       setShowAddForm(false);
 
       setSuccessMsg(
@@ -283,32 +249,6 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
                 className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
               />
             </div>
-
-            <div className="sm:col-span-2">
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={captureGps}
-                  disabled={gpsLoading}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
-                >
-                  {gpsLoading ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Crosshair className="h-4 w-4 text-teal-700" />
-                  )}
-                  <span>
-                    {hasGps ? 'تحديث موقع العميل (GPS)' : 'حفظ موقع العميل (GPS - اختياري)'}
-                  </span>
-                </button>
-                {hasGps && (
-                  <span className="font-mono-tabular text-xs font-medium text-teal-800" dir="ltr">
-                    {gpsLat.toFixed(5)}, {gpsLng.toFixed(5)}
-                  </span>
-                )}
-              </div>
-              {gpsError && <p className="mt-2 text-xs text-amber-700">{gpsError}</p>}
-            </div>
           </div>
 
           {formError && (
@@ -399,7 +339,7 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
                 className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-teal-700 px-5 py-2.5 text-xs font-semibold text-white hover:bg-teal-800"
               >
                 <UserPlus className="h-4 w-4" />
-                <span>إضافة أول عميل</span>
+                <span>إضافة عميل جديد</span>
               </button>
             )}
           </div>

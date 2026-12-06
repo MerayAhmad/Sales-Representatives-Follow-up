@@ -276,7 +276,7 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
 
           <div className="border-b border-slate-200 pb-6">
             <h3 className="font-display text-sm font-bold text-slate-900">
-              الصور الميدانية ({report.photoCount})
+              صور الفاتورة ({report.photoCount})
             </h3>
             {loadingPhotos ? (
               <div className="mt-3 flex items-center gap-2 text-xs text-slate-500">
@@ -284,7 +284,7 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
                 <span>جاري تحميل الصور...</span>
               </div>
             ) : photos.length === 0 ? (
-              <p className="mt-2 text-xs text-slate-500">لا توجد صور مرفقة.</p>
+              <p className="mt-2 text-xs text-slate-500">لا توجد صور فواتير مرفقة.</p>
             ) : (
               <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {photos.map((p, i) => (
@@ -297,7 +297,7 @@ export const ReportDetailDrawer: React.FC<ReportDetailDrawerProps> = ({
                   >
                     <img
                       src={p.dataUrl}
-                      alt={p.caption || `صورة ميدانية ${i + 1}`}
+                      alt={p.caption || `صورة فاتورة ${i + 1}`}
                       referrerPolicy="no-referrer"
                       className="h-48 w-full object-cover"
                     />

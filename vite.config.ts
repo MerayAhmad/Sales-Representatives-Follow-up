@@ -12,14 +12,14 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: ['favicon.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
           name: 'أكبيطرة الميداني — تقارير المندوبين',
           short_name: 'أكبيطرة',
           description: 'تطبيق ميداني لجمع تقارير مندوبي الأدوية البيطرية في سوريا مع GPS والعمل دون إنترنت.',
           theme_color: '#0F766E',
-          background_color: '#F8FAFC',
+          background_color: '#FFFFFF',
           display: 'standalone',
           orientation: 'portrait-primary',
           lang: 'ar',

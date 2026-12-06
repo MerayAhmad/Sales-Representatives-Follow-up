@@ -476,7 +476,7 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                     {item.photos.length > 0 && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">{item.photos.length} صور مرفقة</span>
+                        <span className="tabular-nums">{item.photos.length} صور فاتورة</span>
                       </>
                     )}
                   </div>
