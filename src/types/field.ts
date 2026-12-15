@@ -2,7 +2,7 @@ export type UserRole = 'admin' | 'supervisor' | 'accountant' | 'rep';
 
 export type AccountStatus = 'pending' | 'active' | 'rejected' | 'suspended';
 
-export type ActiveClientType = 'doctor' | 'breeder' | 'pharmacy';
+export type ActiveClientType = 'doctor' | 'breeder' | 'pharmacy' | 'other';
 
 export type LegacyClientType =
   | 'vet_pharmacy'
@@ -26,6 +26,17 @@ export type FinancialTransactionType =
   | 'cash_invoice'
   | 'credit_invoice'
   | 'account_invoice';
+
+export type ActiveMovementTxType = 'cash_sale' | 'credit_sale' | 'cash_receipt';
+
+export type ServiceCategoryType = 'transfer' | 'conversion' | 'maintenance' | 'other';
+
+export type JourneyEventType =
+  | 'idle_stop'
+  | 'active_movement'
+  | 'marketing_task'
+  | 'service'
+  | 'personal_movement';
 
 export type InvoiceCurrency = 'SYP' | 'USD';
 
@@ -80,6 +91,7 @@ export interface AppNotification {
 
 export interface ClientRecord {
   id: string;
+  accountCode: string;
   repId: string;
   repName: string;
   supervisorId?: string | null;
@@ -88,9 +100,11 @@ export interface ClientRecord {
   accountantName?: string;
   clientName: string;
   clientType: ClientType;
+  clientTypeCustom?: string;
   clientPhone: string;
   governorate: string;
   area: string;
+  debtBalanceUsd: number;
   hasGps: boolean;
   gpsLat: number;
   gpsLng: number;
@@ -117,6 +131,138 @@ export interface VoiceNoteDraft {
   durationSec: number;
   category: VoiceNoteCategory;
   sizeKb: number;
+}
+
+export interface VideoDraft {
+  id: string;
+  dataUrl: string;
+  mimeType: string;
+  durationSec: number;
+  sizeKb: number;
+}
+
+export interface JourneyGpsPoint {
+  hasGps: boolean;
+  gpsLat: number;
+  gpsLng: number;
+  gpsAccuracy: number;
+  timestampIso: string;
+}
+
+export interface JourneyMediaRef {
+  mediaId: string;
+  kind: 'voice' | 'photo' | 'video';
+  mimeType: string;
+  durationSec: number;
+  caption: string;
+  sizeKb: number;
+}
+
+export interface ActiveMovementTransaction {
+  type: ActiveMovementTxType;
+  amount: number;
+  currency: InvoiceCurrency;
+}
+
+export interface LocalJourneyEvent {
+  id: string;
+  type: JourneyEventType;
+  timestampIso: string;
+  hasGps: boolean;
+  gpsLat: number;
+  gpsLng: number;
+  gpsAccuracy: number;
+  voiceNote: VoiceNoteDraft | null;
+  photos: VisitPhotoDraft[];
+  video: VideoDraft | null;
+  notes?: string;
+  // active_movement specific fields
+  clientId?: string;
+  clientAccountCode?: string;
+  clientName?: string;
+  clientType?: ClientType;
+  clientTypeCustom?: string;
+  clientPhone?: string;
+  governorate?: string;
+  area?: string;
+  transactions?: ActiveMovementTransaction[];
+  // service specific fields
+  serviceType?: ServiceCategoryType;
+  serviceTypeCustom?: string;
+}
+
+export interface LocalOutboxJourney {
+  id: string;
+  tripCode: string;
+  repId: string;
+  repName: string;
+  governorate: string;
+  phase: 'awaiting_start_voice' | 'in_progress' | 'awaiting_end_voice' | 'ready_to_sync';
+  startPoint: JourneyGpsPoint;
+  startVoiceNote: VoiceNoteDraft | null;
+  events: LocalJourneyEvent[];
+  endPoint: JourneyGpsPoint | null;
+  endVoiceNote: VoiceNoteDraft | null;
+  syncState: OutboxSyncState;
+  lastError?: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface JourneyEventSummary {
+  id: string;
+  type: JourneyEventType;
+  timestampIso: string;
+  hasGps: boolean;
+  gpsLat: number;
+  gpsLng: number;
+  gpsAccuracy: number;
+  notes?: string;
+  clientId?: string;
+  clientAccountCode?: string;
+  clientName?: string;
+  clientType?: ClientType;
+  clientTypeCustom?: string;
+  clientPhone?: string;
+  governorate?: string;
+  area?: string;
+  transactions?: ActiveMovementTransaction[];
+  serviceType?: ServiceCategoryType;
+  serviceTypeCustom?: string;
+  voiceMedia: JourneyMediaRef | null;
+  photoMedia: JourneyMediaRef[];
+  videoMedia: JourneyMediaRef | null;
+}
+
+export interface JourneyReport {
+  id: string;
+  tripCode: string;
+  repId: string;
+  repName: string;
+  supervisorId: string | null;
+  supervisorName: string;
+  accountantId: string | null;
+  accountantName: string;
+  governorate: string;
+  startedAtIso: string;
+  endedAtIso: string;
+  startPoint: JourneyGpsPoint;
+  startVoiceMedia: JourneyMediaRef | null;
+  endPoint: JourneyGpsPoint | null;
+  endVoiceMedia: JourneyMediaRef | null;
+  events: JourneyEventSummary[];
+  eventCount: number;
+  audioCount: number;
+  photoCount: number;
+  videoCount: number;
+  gpsCount: number;
+  reviewStatus: ReviewStatus;
+  supervisorNotes: string;
+  reviewedBy: string;
+  reviewedAtIso: string;
+  isLegacyReport?: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface VisitReport {
@@ -211,17 +357,60 @@ export const ACTIVE_CLIENT_TYPE_OPTIONS: { value: ActiveClientType; label: strin
   { value: 'doctor', label: 'طبيب' },
   { value: 'breeder', label: 'مربي' },
   { value: 'pharmacy', label: 'صيدلية' },
+  { value: 'other', label: 'أخرى' },
 ];
 
 export const CLIENT_TYPE_LABELS: Record<ClientType, string> = {
   doctor: 'طبيب',
   breeder: 'مربي',
   pharmacy: 'صيدلية',
+  other: 'أخرى',
   vet_pharmacy: 'صيدلية',
   vet_clinic: 'طبيب',
   poultry_farm: 'مربي (دواجن)',
   livestock_farm: 'مربي (مواشي)',
   distributor: 'موزع / مستودع',
+};
+
+export function formatClientTypeLabel(type: ClientType, custom?: string): string {
+  if (type === 'other' && custom && custom.trim()) {
+    return custom.trim();
+  }
+  return CLIENT_TYPE_LABELS[type] || String(type);
+}
+
+export const ACTIVE_MOVEMENT_TX_OPTIONS: { value: ActiveMovementTxType; label: string; amountLabel: string }[] = [
+  { value: 'cash_sale', label: 'بيع نقدي', amountLabel: 'قيمة الفاتورة' },
+  { value: 'credit_sale', label: 'بيع دين', amountLabel: 'قيمة الفاتورة' },
+  { value: 'cash_receipt', label: 'قبض نقدي', amountLabel: 'قيمة القبض' },
+];
+
+export const ACTIVE_MOVEMENT_TX_LABELS: Record<ActiveMovementTxType, string> = {
+  cash_sale: 'بيع نقدي',
+  credit_sale: 'بيع دين',
+  cash_receipt: 'قبض نقدي',
+};
+
+export const SERVICE_CATEGORY_OPTIONS: { value: ServiceCategoryType; label: string }[] = [
+  { value: 'transfer', label: 'مناقلة' },
+  { value: 'conversion', label: 'تحويل' },
+  { value: 'maintenance', label: 'صيانة' },
+  { value: 'other', label: 'أخرى' },
+];
+
+export const SERVICE_CATEGORY_LABELS: Record<ServiceCategoryType, string> = {
+  transfer: 'مناقلة',
+  conversion: 'تحويل',
+  maintenance: 'صيانة',
+  other: 'أخرى',
+};
+
+export const JOURNEY_EVENT_LABELS: Record<JourneyEventType, string> = {
+  idle_stop: 'توقف بدون حركة فعالة',
+  active_movement: 'حركة فعالة',
+  marketing_task: 'مهمة تسويقية',
+  service: 'خدمة',
+  personal_movement: 'حركة خاصة (شخصية)',
 };
 
 export const VISIT_OUTCOME_LABELS: Record<Exclude<VisitOutcomeType, ''>, string> = {

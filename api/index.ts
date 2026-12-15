@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import ExcelJS from 'exceljs';
 import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 
@@ -42,19 +43,96 @@ interface NotificationDoc {
 
 interface ClientDoc {
   id: string;
+  accountCode: string;
   repId: string;
   repName: string;
   supervisorId: string | null;
   accountantId: string | null;
   clientName: string;
-  clientType: 'doctor' | 'breeder' | 'pharmacy';
+  clientType: 'doctor' | 'breeder' | 'pharmacy' | 'other';
+  clientTypeCustom?: string;
   clientPhone: string;
   governorate: string;
   area: string;
+  debtBalanceUsd: number;
   hasGps: boolean;
   gpsLat: number;
   gpsLng: number;
   gpsAccuracy: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface JourneyMediaRefDoc {
+  mediaId: string;
+  kind: 'voice' | 'photo' | 'video';
+  mimeType: string;
+  durationSec: number;
+  caption: string;
+  sizeKb: number;
+}
+
+interface JourneyGpsPointDoc {
+  hasGps: boolean;
+  gpsLat: number;
+  gpsLng: number;
+  gpsAccuracy: number;
+  timestampIso: string;
+}
+
+interface JourneyEventDoc {
+  id: string;
+  type: 'idle_stop' | 'active_movement' | 'marketing_task' | 'service' | 'personal_movement';
+  timestampIso: string;
+  hasGps: boolean;
+  gpsLat: number;
+  gpsLng: number;
+  gpsAccuracy: number;
+  notes?: string;
+  clientId?: string;
+  clientAccountCode?: string;
+  clientName?: string;
+  clientType?: string;
+  clientTypeCustom?: string;
+  clientPhone?: string;
+  governorate?: string;
+  area?: string;
+  transactions?: {
+    type: 'cash_sale' | 'credit_sale' | 'cash_receipt';
+    amount: number;
+    currency: 'SYP' | 'USD';
+  }[];
+  serviceType?: 'transfer' | 'conversion' | 'maintenance' | 'other';
+  serviceTypeCustom?: string;
+  voiceMedia: JourneyMediaRefDoc | null;
+  photoMedia: JourneyMediaRefDoc[];
+  videoMedia: JourneyMediaRefDoc | null;
+}
+
+interface JourneyDoc {
+  id: string;
+  tripCode: string;
+  repId: string;
+  repName: string;
+  supervisorId: string | null;
+  accountantId: string | null;
+  governorate: string;
+  startedAtIso: string;
+  endedAtIso: string;
+  startPoint: JourneyGpsPointDoc;
+  startVoiceMedia: JourneyMediaRefDoc | null;
+  endPoint: JourneyGpsPointDoc | null;
+  endVoiceMedia: JourneyMediaRefDoc | null;
+  events: JourneyEventDoc[];
+  eventCount: number;
+  audioCount: number;
+  photoCount: number;
+  videoCount: number;
+  gpsCount: number;
+  reviewStatus: 'pending' | 'approved' | 'follow_up';
+  supervisorNotes: string;
+  reviewedBy: string;
+  reviewedAtIso: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -630,7 +708,7 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
 }
 
 const app = express();
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, storage: 'firestore' });
@@ -977,9 +1055,10 @@ app.get(
   requireAdmin,
   asyncHandler(async (_req, res) => {
     const db = getDb();
-    const [usersSnap, reportsSnap, clientsSnap] = await Promise.all([
+    const [usersSnap, reportsSnap, journeysSnap, clientsSnap] = await Promise.all([
       db.collection('users').get(),
       db.collection('visit_reports').get(),
+      db.collection('journeys').get(),
       db.collection('clients').get(),
     ]);
 
@@ -992,7 +1071,16 @@ app.get(
     }
 
     const reportCounts = new Map<string, number>();
+    const countedIds = new Set<string>();
+    for (const jDoc of journeysSnap.docs) {
+      countedIds.add(jDoc.id);
+      const repId = String(jDoc.data()?.repId || '');
+      if (repId) {
+        reportCounts.set(repId, (reportCounts.get(repId) || 0) + 1);
+      }
+    }
     for (const rDoc of reportsSnap.docs) {
+      if (countedIds.has(rDoc.id)) continue;
       const repId = String(rDoc.data()?.repId || '');
       if (repId) {
         reportCounts.set(repId, (reportCounts.get(repId) || 0) + 1);
@@ -1230,46 +1318,39 @@ app.patch(
 
     await targetRef.update(updates);
 
-    // If rep's supervisor or accountant changed, sync across their reports and clients
+    // If rep's supervisor or accountant changed, sync across their reports, journeys, and clients
     const supChanged = nextRole === 'rep' && nextSupervisorId !== (target.supervisorId || null);
     const accChanged = nextRole === 'rep' && nextAccountantId !== (target.accountantId || null);
     if (supChanged || accChanged) {
-      const [repReportsSnap, repClientsSnap] = await Promise.all([
+      const [repReportsSnap, repJourneysSnap, repClientsSnap] = await Promise.all([
         db.collection('visit_reports').where('repId', '==', target.id).get(),
+        db.collection('journeys').where('repId', '==', target.id).get(),
         db.collection('clients').where('repId', '==', target.id).get(),
       ]);
 
-      const batch = db.batch();
-      let hasUpdates = false;
-      for (const rDoc of repReportsSnap.docs) {
+      const patchDocs = [...repReportsSnap.docs, ...repJourneysSnap.docs, ...repClientsSnap.docs];
+      let batch = db.batch();
+      let batchOps = 0;
+      for (const docItem of patchDocs) {
         const patch: Record<string, unknown> = {};
-        if (supChanged && (rDoc.data()?.supervisorId || null) !== nextSupervisorId) {
+        if (supChanged && (docItem.data()?.supervisorId || null) !== nextSupervisorId) {
           patch.supervisorId = nextSupervisorId;
         }
-        if (accChanged && (rDoc.data()?.accountantId || null) !== nextAccountantId) {
+        if (accChanged && (docItem.data()?.accountantId || null) !== nextAccountantId) {
           patch.accountantId = nextAccountantId;
         }
         if (Object.keys(patch).length > 0) {
           patch.updatedAt = now;
-          batch.update(rDoc.ref, patch);
-          hasUpdates = true;
+          batch.update(docItem.ref, patch);
+          batchOps += 1;
+          if (batchOps >= 400) {
+            await batch.commit();
+            batch = db.batch();
+            batchOps = 0;
+          }
         }
       }
-      for (const cDoc of repClientsSnap.docs) {
-        const patch: Record<string, unknown> = {};
-        if (supChanged && (cDoc.data()?.supervisorId || null) !== nextSupervisorId) {
-          patch.supervisorId = nextSupervisorId;
-        }
-        if (accChanged && (cDoc.data()?.accountantId || null) !== nextAccountantId) {
-          patch.accountantId = nextAccountantId;
-        }
-        if (Object.keys(patch).length > 0) {
-          patch.updatedAt = now;
-          batch.update(cDoc.ref, patch);
-          hasUpdates = true;
-        }
-      }
-      if (hasUpdates) {
+      if (batchOps > 0) {
         await batch.commit();
       }
     }
@@ -1390,8 +1471,8 @@ function mapClientDoc(c: Record<string, unknown>, docId: string, staffNameMap: M
   const supervisorId = typeof c.supervisorId === 'string' && c.supervisorId ? c.supervisorId : null;
   const accountantId = typeof c.accountantId === 'string' && c.accountantId ? c.accountantId : null;
   const rawType = String(c.clientType || 'pharmacy');
-  const clientType =
-    rawType === 'doctor' || rawType === 'breeder' || rawType === 'pharmacy'
+  const clientType: 'doctor' | 'breeder' | 'pharmacy' | 'other' =
+    rawType === 'doctor' || rawType === 'breeder' || rawType === 'pharmacy' || rawType === 'other'
       ? rawType
       : rawType === 'vet_clinic'
       ? 'doctor'
@@ -1401,6 +1482,7 @@ function mapClientDoc(c: Record<string, unknown>, docId: string, staffNameMap: M
 
   return {
     id: docId,
+    accountCode: String(c.accountCode || ''),
     repId: String(c.repId || ''),
     repName: String(c.repName || ''),
     supervisorId,
@@ -1409,9 +1491,11 @@ function mapClientDoc(c: Record<string, unknown>, docId: string, staffNameMap: M
     accountantName: accountantId ? staffNameMap.get(accountantId) || '' : '',
     clientName: String(c.clientName || ''),
     clientType,
+    clientTypeCustom: typeof c.clientTypeCustom === 'string' ? c.clientTypeCustom : '',
     clientPhone: String(c.clientPhone || ''),
-    governorate: String(c.governorate || 'دمشق'),
+    governorate: String(c.governorate || ''),
     area: String(c.area || ''),
+    debtBalanceUsd: Number(c.debtBalanceUsd) || 0,
     hasGps: Boolean(c.hasGps),
     gpsLat: Number(c.gpsLat) || 0,
     gpsLng: Number(c.gpsLng) || 0,
@@ -1469,23 +1553,28 @@ app.post(
       typeof body.id === 'string'
         ? body.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
         : '';
+    const accountCode =
+      typeof body.accountCode === 'string' ? body.accountCode.trim().slice(0, 60) : '';
     const clientName =
       typeof body.clientName === 'string' ? body.clientName.trim().slice(0, 120) : '';
     const governorate =
-      typeof body.governorate === 'string' && body.governorate.trim()
-        ? body.governorate.trim().slice(0, 40)
-        : me.governorate;
+      typeof body.governorate === 'string' ? body.governorate.trim().slice(0, 40) : '';
 
     if (!clientId || clientName.length < 2) {
       res.status(400).json({ error: 'اسم العميل ومعرّف العميل مطلوبان (حرفان على الأقل).' });
       return;
     }
 
-    const validTypes = ['doctor', 'breeder', 'pharmacy'] as const;
+    const validTypes = ['doctor', 'breeder', 'pharmacy', 'other'] as const;
     const clientType = validTypes.includes(body.clientType) ? body.clientType : 'pharmacy';
+    const clientTypeCustom =
+      clientType === 'other' && typeof body.clientTypeCustom === 'string'
+        ? body.clientTypeCustom.trim().slice(0, 60)
+        : '';
     const clientPhone =
       typeof body.clientPhone === 'string' ? body.clientPhone.trim().slice(0, 30) : '';
-    const area = typeof body.area === 'string' ? body.area.trim().slice(0, 100) : '';
+    const area = typeof body.area === 'string' ? body.area.trim().slice(0, 140) : '';
+    const debtBalanceUsd = Math.round((Number(body.debtBalanceUsd) || 0) * 100) / 100;
     const hasGps = Boolean(body.hasGps);
     const gpsLat = hasGps ? Math.max(-90, Math.min(90, Number(body.gpsLat) || 0)) : 0;
     const gpsLng = hasGps ? Math.max(-180, Math.min(180, Number(body.gpsLng) || 0)) : 0;
@@ -1508,7 +1597,6 @@ app.post(
         res.status(403).json({ error: 'لا تملك صلاحية الوصول إلى بيانات هذا العميل.' });
         return;
       }
-      // Permanent basic client info is immutable once created
       res.json({
         ok: true,
         alreadyExists: true,
@@ -1519,15 +1607,18 @@ app.post(
 
     const clientDoc: ClientDoc = {
       id: clientId,
+      accountCode,
       repId: me.id,
       repName: me.fullName,
       supervisorId: assignedSupervisorId,
       accountantId: assignedAccountantId,
       clientName,
       clientType,
+      ...(clientTypeCustom ? { clientTypeCustom } : {}),
       clientPhone,
       governorate,
       area,
+      debtBalanceUsd,
       hasGps,
       gpsLat,
       gpsLng,
@@ -2162,6 +2253,1155 @@ app.delete(
     batch.delete(reportRef);
     await batch.commit();
 
+    res.json({ ok: true });
+  })
+);
+
+// --- Admin Excel Template & Client Import ---
+function normalizeArabicLookup(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ');
+}
+
+function extractExcelCellText(cell: ExcelJS.Cell): string {
+  const val = cell.value;
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+    return String(val).trim();
+  }
+  if (val instanceof Date) {
+    return val.toISOString();
+  }
+  if (typeof val === 'object') {
+    if ('result' in val && val.result !== undefined && val.result !== null) {
+      return String(val.result).trim();
+    }
+    if ('text' in val && typeof val.text === 'string') {
+      return val.text.trim();
+    }
+    if ('richText' in val && Array.isArray(val.richText)) {
+      return val.richText.map((rt) => String(rt.text || '')).join('').trim();
+    }
+  }
+  return String(val).trim();
+}
+
+app.get(
+  '/api/admin/clients/template',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'أكبيطرة الميداني';
+    workbook.created = new Date();
+    const sheet = workbook.addWorksheet('بيانات العملاء', {
+      views: [{ rightToLeft: true }],
+    });
+
+    sheet.columns = [
+      { header: 'رمز الحساب', key: 'accountCode', width: 20 },
+      { header: 'اسم العميل', key: 'clientName', width: 32 },
+      { header: 'رصيد الحساب $', key: 'debtBalanceUsd', width: 18 },
+      { header: 'المندوب', key: 'repName', width: 24 },
+      { header: 'مشرف المندوبين', key: 'supervisorName', width: 24 },
+      { header: 'المحاسب المشرف', key: 'accountantName', width: 24 },
+    ];
+
+    const headerRow = sheet.getRow(1);
+    headerRow.height = 28;
+    headerRow.eachCell((cell) => {
+      cell.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF0F172A' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFF1F5F9' },
+      };
+      cell.border = {
+        top: { style: 'thin', color: { argb: 'FF94A3B8' } },
+        bottom: { style: 'medium', color: { argb: 'FF0F766E' } },
+        left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      };
+    });
+
+    sheet.autoFilter = 'A1:F1';
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="akbaytara_clients_template.xlsx"'
+    );
+    res.send(Buffer.from(buffer));
+  })
+);
+
+app.post(
+  '/api/admin/clients/import',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const rawBase64 = typeof req.body?.base64 === 'string' ? req.body.base64.trim() : '';
+    if (!rawBase64) {
+      res.status(400).json({ error: 'يرجى إرفاق ملف إكسيل صالح (.xlsx).' });
+      return;
+    }
+
+    const cleanBase64 = rawBase64.includes(',') ? rawBase64.split(',').pop() || '' : rawBase64;
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    if (buffer.length < 32 || buffer.length > 5 * 1024 * 1024) {
+      res.status(400).json({ error: 'حجم ملف الإكسيل غير صالح (الحد الأقصى ٥ ميغابايت).' });
+      return;
+    }
+    // Validate ZIP magic bytes PK\x03\x04 required for .xlsx before in-memory parsing
+    if (buffer[0] !== 0x50 || buffer[1] !== 0x4b || buffer[2] !== 0x03 || buffer[3] !== 0x04) {
+      res.status(400).json({ error: 'صيغة الملف غير مدعومة، يرجى استخدام قالب .xlsx الرسمي.' });
+      return;
+    }
+
+    const workbook = new ExcelJS.Workbook();
+    try {
+      await workbook.xlsx.load(buffer as unknown as Parameters<typeof workbook.xlsx.load>[0]);
+    } catch {
+      res.status(400).json({ error: 'تعذر قراءة ملف الإكسيل. تأكد من سلامة الملف.' });
+      return;
+    }
+
+    const sheet = workbook.worksheets[0];
+    if (!sheet) {
+      res.status(400).json({ error: 'ملف الإكسيل لا يحتوي على أي ورقة عمل.' });
+      return;
+    }
+
+    // Map column indexes flexibly from row 1 headers
+    const headerRow = sheet.getRow(1);
+    let colAccountCode = 1;
+    let colClientName = 2;
+    let colDebt = 3;
+    let colRep = 4;
+    let colSup = 5;
+    let colAcc = 6;
+
+    headerRow.eachCell((cell, colNum) => {
+      const h = normalizeArabicLookup(extractExcelCellText(cell));
+      if (!h) return;
+      if (h.includes('رمز')) colAccountCode = colNum;
+      else if (h.includes('عميل')) colClientName = colNum;
+      else if (h.includes('رصيد') || h.includes('دين')) colDebt = colNum;
+      else if (h.includes('مشرف المندوبين') || (h.includes('مشرف') && !h.includes('محاسب')))
+        colSup = colNum;
+      else if (h.includes('محاسب')) colAcc = colNum;
+      else if (h.includes('مندوب')) colRep = colNum;
+    });
+
+    const db = getDb();
+    const [usersSnap, clientsSnap] = await Promise.all([
+      db.collection('users').get(),
+      db.collection('clients').get(),
+    ]);
+
+    const users = usersSnap.docs.map((d) =>
+      normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
+    );
+    const repsByKey = new Map<string, UserDoc>();
+    const supsByKey = new Map<string, UserDoc>();
+    const accsByKey = new Map<string, UserDoc>();
+
+    for (const u of users) {
+      const nameKey = normalizeArabicLookup(u.fullName);
+      const userKey = normalizeArabicLookup(u.username);
+      if (u.role === 'rep') {
+        if (nameKey) repsByKey.set(nameKey, u);
+        if (userKey) repsByKey.set(userKey, u);
+      } else if (u.role === 'supervisor') {
+        if (nameKey) supsByKey.set(nameKey, u);
+        if (userKey) supsByKey.set(userKey, u);
+      } else if (u.role === 'accountant') {
+        if (nameKey) accsByKey.set(nameKey, u);
+        if (userKey) accsByKey.set(userKey, u);
+      }
+    }
+
+    const existingByCodeAndRep = new Map<string, { id: string; data: Record<string, unknown> }>();
+    const existingByNameAndRep = new Map<string, { id: string; data: Record<string, unknown> }>();
+    for (const cDoc of clientsSnap.docs) {
+      const cData = cDoc.data() as Record<string, unknown>;
+      const repId = String(cData.repId || '');
+      const code = normalizeArabicLookup(cData.accountCode);
+      const cname = normalizeArabicLookup(cData.clientName);
+      if (code && repId) {
+        existingByCodeAndRep.set(`${repId}::${code}`, { id: cDoc.id, data: cData });
+      }
+      if (cname && repId) {
+        existingByNameAndRep.set(`${repId}::${cname}`, { id: cDoc.id, data: cData });
+      }
+    }
+
+    const now = new Date().toISOString();
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+    const warnings: string[] = [];
+
+    let batch = db.batch();
+    let batchOps = 0;
+
+    const totalRows = sheet.rowCount;
+    for (let rIdx = 2; rIdx <= totalRows; rIdx++) {
+      const row = sheet.getRow(rIdx);
+      const accountCode = extractExcelCellText(row.getCell(colAccountCode)).slice(0, 60);
+      const clientName = extractExcelCellText(row.getCell(colClientName)).slice(0, 120);
+      const rawDebt = extractExcelCellText(row.getCell(colDebt)).replace(/[,$\s]/g, '');
+      const repText = extractExcelCellText(row.getCell(colRep));
+      const supText = extractExcelCellText(row.getCell(colSup));
+      const accText = extractExcelCellText(row.getCell(colAcc));
+
+      if (!accountCode && !clientName && !rawDebt && !repText && !supText && !accText) {
+        continue;
+      }
+
+      if (clientName.length < 2) {
+        skippedCount += 1;
+        warnings.push(`السطر ${rIdx}: اسم العميل مفقود أو قصير جداً.`);
+        continue;
+      }
+
+      const repUser = repsByKey.get(normalizeArabicLookup(repText));
+      if (!repUser) {
+        skippedCount += 1;
+        warnings.push(
+          `السطر ${rIdx} (${clientName}): لم يتم العثور على المندوب "${repText || 'فارغ'}".`
+        );
+        continue;
+      }
+
+      const supUser = supText ? supsByKey.get(normalizeArabicLookup(supText)) : undefined;
+      const accUser = accText ? accsByKey.get(normalizeArabicLookup(accText)) : undefined;
+      const resolvedSupId = supUser ? supUser.id : repUser.supervisorId || null;
+      const resolvedAccId = accUser ? accUser.id : repUser.accountantId || null;
+
+      const parsedDebt = Number(rawDebt || 0);
+      const debtBalanceUsd = Number.isFinite(parsedDebt)
+        ? Math.round(parsedDebt * 100) / 100
+        : 0;
+
+      const codeKey = accountCode
+        ? `${repUser.id}::${normalizeArabicLookup(accountCode)}`
+        : '';
+      const nameKey = `${repUser.id}::${normalizeArabicLookup(clientName)}`;
+      const matched =
+        (codeKey ? existingByCodeAndRep.get(codeKey) : undefined) ||
+        existingByNameAndRep.get(nameKey);
+
+      if (matched) {
+        const ref = db.collection('clients').doc(matched.id);
+        batch.update(ref, {
+          accountCode: accountCode || String(matched.data.accountCode || ''),
+          clientName,
+          debtBalanceUsd,
+          repId: repUser.id,
+          repName: repUser.fullName,
+          supervisorId: resolvedSupId,
+          accountantId: resolvedAccId,
+          updatedAt: now,
+        });
+        updatedCount += 1;
+      } else {
+        const newId = `cli_imp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const newClient: ClientDoc = {
+          id: newId,
+          accountCode,
+          repId: repUser.id,
+          repName: repUser.fullName,
+          supervisorId: resolvedSupId,
+          accountantId: resolvedAccId,
+          clientName,
+          clientType: 'pharmacy',
+          clientPhone: '',
+          governorate: repUser.governorate || '',
+          area: '',
+          debtBalanceUsd,
+          hasGps: false,
+          gpsLat: 0,
+          gpsLng: 0,
+          gpsAccuracy: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const ref = db.collection('clients').doc(newId);
+        batch.set(ref, newClient);
+        if (codeKey) existingByCodeAndRep.set(codeKey, { id: newId, data: newClient as unknown as Record<string, unknown> });
+        existingByNameAndRep.set(nameKey, { id: newId, data: newClient as unknown as Record<string, unknown> });
+        createdCount += 1;
+      }
+
+      batchOps += 1;
+      if (batchOps >= 400) {
+        await batch.commit();
+        batch = db.batch();
+        batchOps = 0;
+      }
+    }
+
+    if (batchOps > 0) {
+      await batch.commit();
+    }
+
+    res.json({
+      ok: true,
+      createdCount,
+      updatedCount,
+      skippedCount,
+      warnings: warnings.slice(0, 20),
+    });
+  })
+);
+
+// --- Field Journeys (رحلات المندوبين) Endpoints ---
+async function allocateUniqueTripCode(db: Firestore): Promise<string> {
+  const seqRef = db.collection('_server_config').doc('journey_seq');
+  const nextSeq = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(seqRef);
+    const current = snap.exists ? Number(snap.data()?.seq || 0) : 0;
+    const next = current + 1;
+    tx.set(seqRef, { seq: next, updatedAt: new Date().toISOString() }, { merge: true });
+    return next;
+  });
+  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  return `TR-${datePart}-${String(nextSeq).padStart(5, '0')}`;
+}
+
+function mapLegacyReportToJourney(
+  r: VisitReportDoc,
+  staffNameMap: Map<string, string>
+) {
+  const amount =
+    r.invoiceAmount !== undefined ? Number(r.invoiceAmount) || 0 : Number(r.orderValueSyp) || 0;
+  const currency: 'SYP' | 'USD' = r.invoiceCurrency === 'USD' ? 'USD' : 'SYP';
+  const visitedAtIso = toIsoString(r.visitedAtIso, new Date().toISOString());
+  const isPersonal = r.reportCategory === 'personal_stop';
+
+  const photoMedia: JourneyMediaRefDoc[] = [];
+  for (let i = 0; i < (Number(r.photoCount) || 0); i++) {
+    photoMedia.push({
+      mediaId: `legacy_photo_${i}`,
+      kind: 'photo',
+      mimeType: 'image/jpeg',
+      durationSec: 0,
+      caption: 'مستند مرفق',
+      sizeKb: 0,
+    });
+  }
+
+  const voiceMedia: JourneyMediaRefDoc | null = r.hasVoiceNote
+    ? {
+        mediaId: 'legacy_voice_primary',
+        kind: 'voice',
+        mimeType: 'audio/webm',
+        durationSec: Number(r.voiceNoteDurationSec) || 0,
+        caption: 'تسجيل صوتي',
+        sizeKb: 0,
+      }
+    : null;
+
+  const transactions: JourneyEventDoc['transactions'] = [];
+  if (!isPersonal && r.visitOutcomeType !== 'without_financial' && amount > 0) {
+    const ft = Array.isArray(r.financialTypes) && r.financialTypes[0] ? r.financialTypes[0] : 'cash_invoice';
+    const mappedType =
+      ft === 'credit_invoice'
+        ? 'credit_sale'
+        : ft === 'account_invoice'
+        ? 'cash_receipt'
+        : 'cash_sale';
+    transactions.push({ type: mappedType, amount, currency });
+  }
+
+  const evt: JourneyEventDoc = {
+    id: `evt_${r.id}`,
+    type: isPersonal ? 'personal_movement' : 'active_movement',
+    timestampIso: visitedAtIso,
+    hasGps: Boolean(r.hasGps),
+    gpsLat: Number(r.gpsLat) || 0,
+    gpsLng: Number(r.gpsLng) || 0,
+    gpsAccuracy: Number(r.gpsAccuracy) || 0,
+    notes: r.notes || '',
+    clientId: r.clientId || '',
+    clientName: r.clientName || '',
+    clientType: r.clientType || 'pharmacy',
+    clientPhone: r.clientPhone || '',
+    governorate: r.governorate || '',
+    area: r.area || '',
+    transactions,
+    voiceMedia,
+    photoMedia,
+    videoMedia: null,
+  };
+
+  return {
+    id: r.id,
+    tripCode: `LEG-${r.id.slice(-6).toUpperCase()}`,
+    repId: r.repId,
+    repName: r.repName,
+    supervisorId: r.supervisorId || null,
+    supervisorName: r.supervisorId ? staffNameMap.get(r.supervisorId) || '' : '',
+    accountantId: r.accountantId || null,
+    accountantName: r.accountantId ? staffNameMap.get(r.accountantId) || '' : '',
+    governorate: r.governorate || '',
+    startedAtIso: visitedAtIso,
+    endedAtIso: visitedAtIso,
+    startPoint: {
+      hasGps: Boolean(r.hasGps),
+      gpsLat: Number(r.gpsLat) || 0,
+      gpsLng: Number(r.gpsLng) || 0,
+      gpsAccuracy: Number(r.gpsAccuracy) || 0,
+      timestampIso: visitedAtIso,
+    },
+    startVoiceMedia: null,
+    endPoint: null,
+    endVoiceMedia: null,
+    events: [evt],
+    eventCount: 1,
+    audioCount: voiceMedia ? 1 : 0,
+    photoCount: photoMedia.length,
+    videoCount: 0,
+    gpsCount: r.hasGps ? 1 : 0,
+    reviewStatus: r.reviewStatus === 'approved' ? 'approved' : 'pending',
+    supervisorNotes: r.supervisorNotes || '',
+    reviewedBy: r.reviewedBy || '',
+    reviewedAtIso: toIsoString(r.reviewedAtIso, ''),
+    isLegacyReport: true,
+    createdAt: toIsoString(r.createdAt, visitedAtIso),
+    updatedAt: toIsoString(r.updatedAt, visitedAtIso),
+  };
+}
+
+function mapJourneyDoc(j: JourneyDoc, staffNameMap: Map<string, string>) {
+  return {
+    id: j.id,
+    tripCode: j.tripCode,
+    repId: j.repId,
+    repName: j.repName,
+    supervisorId: j.supervisorId || null,
+    supervisorName: j.supervisorId ? staffNameMap.get(j.supervisorId) || '' : '',
+    accountantId: j.accountantId || null,
+    accountantName: j.accountantId ? staffNameMap.get(j.accountantId) || '' : '',
+    governorate: j.governorate || '',
+    startedAtIso: toIsoString(j.startedAtIso, j.createdAt),
+    endedAtIso: toIsoString(j.endedAtIso, j.createdAt),
+    startPoint: j.startPoint,
+    startVoiceMedia: j.startVoiceMedia || null,
+    endPoint: j.endPoint || null,
+    endVoiceMedia: j.endVoiceMedia || null,
+    events: Array.isArray(j.events) ? j.events : [],
+    eventCount: Number(j.eventCount) || (Array.isArray(j.events) ? j.events.length : 0),
+    audioCount: Number(j.audioCount) || 0,
+    photoCount: Number(j.photoCount) || 0,
+    videoCount: Number(j.videoCount) || 0,
+    gpsCount: Number(j.gpsCount) || 0,
+    reviewStatus: j.reviewStatus === 'approved' ? 'approved' : 'pending',
+    supervisorNotes: j.supervisorNotes || '',
+    reviewedBy: j.reviewedBy || '',
+    reviewedAtIso: toIsoString(j.reviewedAtIso, ''),
+    isLegacyReport: false,
+    createdAt: toIsoString(j.createdAt, j.startedAtIso),
+    updatedAt: toIsoString(j.updatedAt, j.endedAtIso),
+  };
+}
+
+function sanitizeMediaRef(raw: unknown, expectedKind: 'voice' | 'photo' | 'video'): JourneyMediaRefDoc | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const mediaId =
+    typeof obj.mediaId === 'string'
+      ? obj.mediaId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
+      : '';
+  if (!mediaId) return null;
+  return {
+    mediaId,
+    kind: expectedKind,
+    mimeType: typeof obj.mimeType === 'string' ? obj.mimeType.slice(0, 80) : '',
+    durationSec: Math.max(0, Math.min(3600, Math.round(Number(obj.durationSec) || 0))),
+    caption: typeof obj.caption === 'string' ? obj.caption.trim().slice(0, 200) : '',
+    sizeKb: Math.max(0, Math.round(Number(obj.sizeKb) || 0)),
+  };
+}
+
+function sanitizeGpsPoint(raw: unknown, fallbackIso: string): JourneyGpsPointDoc {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const hasGps = Boolean(obj.hasGps);
+  return {
+    hasGps,
+    gpsLat: hasGps ? Math.max(-90, Math.min(90, Number(obj.gpsLat) || 0)) : 0,
+    gpsLng: hasGps ? Math.max(-180, Math.min(180, Number(obj.gpsLng) || 0)) : 0,
+    gpsAccuracy: hasGps ? Math.max(0, Math.min(100000, Number(obj.gpsAccuracy) || 0)) : 0,
+    timestampIso:
+      typeof obj.timestampIso === 'string' && obj.timestampIso.length >= 10
+        ? obj.timestampIso.slice(0, 40)
+        : fallbackIso,
+  };
+}
+
+app.get(
+  '/api/journeys',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const scope = req.query.scope === 'mine' ? 'mine' : 'role';
+    const db = getDb();
+
+    const [usersSnap, journeysSnap, legacySnap] = await Promise.all([
+      db.collection('users').get(),
+      me.role === 'admin' && scope !== 'mine'
+        ? db.collection('journeys').get()
+        : me.role === 'supervisor' && scope !== 'mine'
+        ? db.collection('journeys').where('supervisorId', '==', me.id).get()
+        : me.role === 'accountant' && scope !== 'mine'
+        ? db.collection('journeys').where('accountantId', '==', me.id).get()
+        : db.collection('journeys').where('repId', '==', me.id).get(),
+      me.role === 'admin' && scope !== 'mine'
+        ? db.collection('visit_reports').get()
+        : me.role === 'supervisor' && scope !== 'mine'
+        ? db.collection('visit_reports').where('supervisorId', '==', me.id).get()
+        : me.role === 'accountant' && scope !== 'mine'
+        ? db.collection('visit_reports').where('accountantId', '==', me.id).get()
+        : db.collection('visit_reports').where('repId', '==', me.id).get(),
+    ]);
+
+    const staffNameMap = new Map<string, string>();
+    for (const sDoc of usersSnap.docs) {
+      const sData = normalizeUserDoc(sDoc.id, sDoc.data() as Record<string, unknown>);
+      staffNameMap.set(sData.id, sData.fullName);
+    }
+    staffNameMap.set(me.id, me.fullName);
+
+    const seenIds = new Set<string>();
+    const journeys = journeysSnap.docs.map((d) => {
+      seenIds.add(d.id);
+      return mapJourneyDoc(d.data() as JourneyDoc, staffNameMap);
+    });
+
+    for (const lDoc of legacySnap.docs) {
+      if (seenIds.has(lDoc.id)) continue;
+      journeys.push(mapLegacyReportToJourney(lDoc.data() as VisitReportDoc, staffNameMap));
+    }
+
+    journeys.sort((a, b) => b.startedAtIso.localeCompare(a.startedAtIso));
+    res.json({ journeys });
+  })
+);
+
+app.get(
+  '/api/journeys/:id',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const journeyId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const jSnap = await db.collection('journeys').doc(journeyId).get();
+    if (jSnap.exists) {
+      const j = jSnap.data() as JourneyDoc;
+      const allowed =
+        me.role === 'admin' ||
+        j.repId === me.id ||
+        (me.role === 'supervisor' && j.supervisorId === me.id) ||
+        (me.role === 'accountant' && j.accountantId === me.id);
+      if (!allowed) {
+        res.status(403).json({ error: 'غير مصرح بعرض تفاصيل هذه الرحلة.' });
+        return;
+      }
+      const staffNameMap = new Map<string, string>();
+      if (j.supervisorId) await resolveUserName(db, j.supervisorId, staffNameMap);
+      if (j.accountantId) await resolveUserName(db, j.accountantId, staffNameMap);
+      res.json({ journey: mapJourneyDoc(j, staffNameMap) });
+      return;
+    }
+
+    const legSnap = await db.collection('visit_reports').doc(journeyId).get();
+    if (!legSnap.exists) {
+      res.status(404).json({ error: 'الرحلة المطلوبة غير موجودة أو تم حذفها.' });
+      return;
+    }
+    const leg = legSnap.data() as VisitReportDoc;
+    const allowed =
+      me.role === 'admin' ||
+      leg.repId === me.id ||
+      (me.role === 'supervisor' && leg.supervisorId === me.id) ||
+      (me.role === 'accountant' && leg.accountantId === me.id);
+    if (!allowed) {
+      res.status(403).json({ error: 'غير مصرح بعرض تفاصيل هذه الرحلة.' });
+      return;
+    }
+    const staffNameMap = new Map<string, string>();
+    if (leg.supervisorId) await resolveUserName(db, leg.supervisorId, staffNameMap);
+    if (leg.accountantId) await resolveUserName(db, leg.accountantId, staffNameMap);
+    res.json({ journey: mapLegacyReportToJourney(leg, staffNameMap) });
+  })
+);
+
+app.post(
+  '/api/journeys/sync',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const db = getDb();
+    const body = req.body || {};
+
+    const journeyId =
+      typeof body.id === 'string'
+        ? body.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
+        : '';
+    if (!journeyId) {
+      res.status(400).json({ error: 'معرّف الرحلة غير صالح.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const startPoint = sanitizeGpsPoint(body.startPoint, now);
+    const endPoint = body.endPoint ? sanitizeGpsPoint(body.endPoint, now) : null;
+    const startVoiceMedia = sanitizeMediaRef(body.startVoiceMedia, 'voice');
+    const endVoiceMedia = sanitizeMediaRef(body.endVoiceMedia, 'voice');
+
+    const rawEvents = Array.isArray(body.events) ? body.events.slice(0, 120) : [];
+    const validEventTypes = [
+      'idle_stop',
+      'active_movement',
+      'marketing_task',
+      'service',
+      'personal_movement',
+    ] as const;
+    const validTxTypes = ['cash_sale', 'credit_sale', 'cash_receipt'] as const;
+    const validServiceTypes = ['transfer', 'conversion', 'maintenance', 'other'] as const;
+
+    const events: JourneyEventDoc[] = [];
+    let audioCount = (startVoiceMedia ? 1 : 0) + (endVoiceMedia ? 1 : 0);
+    let photoCount = 0;
+    let videoCount = 0;
+    let gpsCount = (startPoint.hasGps ? 1 : 0) + (endPoint?.hasGps ? 1 : 0);
+
+    for (const rawEv of rawEvents) {
+      if (!rawEv || typeof rawEv !== 'object') continue;
+      const evObj = rawEv as Record<string, unknown>;
+      const evType = validEventTypes.includes(
+        evObj.type as (typeof validEventTypes)[number]
+      )
+        ? (evObj.type as JourneyEventDoc['type'])
+        : 'idle_stop';
+      const evId =
+        typeof evObj.id === 'string'
+          ? evObj.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 100)
+          : `evt_${events.length + 1}`;
+      const gps = sanitizeGpsPoint(evObj, startPoint.timestampIso);
+      if (gps.hasGps) gpsCount += 1;
+
+      const voiceMedia = sanitizeMediaRef(evObj.voiceMedia, 'voice');
+      if (voiceMedia) audioCount += 1;
+
+      const rawPhotos = Array.isArray(evObj.photoMedia) ? evObj.photoMedia.slice(0, 6) : [];
+      const photoMedia: JourneyMediaRefDoc[] = [];
+      for (const rp of rawPhotos) {
+        const sanitizedP = sanitizeMediaRef(rp, 'photo');
+        if (sanitizedP) photoMedia.push(sanitizedP);
+      }
+      photoCount += photoMedia.length;
+
+      const videoMedia = sanitizeMediaRef(evObj.videoMedia, 'video');
+      if (videoMedia) videoCount += 1;
+
+      const rawTx = Array.isArray(evObj.transactions) ? evObj.transactions.slice(0, 5) : [];
+      const transactions: NonNullable<JourneyEventDoc['transactions']> = [];
+      for (const t of rawTx) {
+        if (!t || typeof t !== 'object') continue;
+        const tObj = t as Record<string, unknown>;
+        if (!validTxTypes.includes(tObj.type as (typeof validTxTypes)[number])) continue;
+        const currency = tObj.currency === 'USD' ? 'USD' : 'SYP';
+        const amt = Math.max(0, Math.min(1000000000, Number(tObj.amount) || 0));
+        transactions.push({
+          type: tObj.type as 'cash_sale' | 'credit_sale' | 'cash_receipt',
+          amount: currency === 'USD' ? Math.round(amt * 100) / 100 : Math.round(amt),
+          currency,
+        });
+      }
+
+      const serviceType = validServiceTypes.includes(
+        evObj.serviceType as (typeof validServiceTypes)[number]
+      )
+        ? (evObj.serviceType as JourneyEventDoc['serviceType'])
+        : undefined;
+
+      events.push({
+        id: evId,
+        type: evType,
+        timestampIso: gps.timestampIso,
+        hasGps: gps.hasGps,
+        gpsLat: gps.gpsLat,
+        gpsLng: gps.gpsLng,
+        gpsAccuracy: gps.gpsAccuracy,
+        notes: typeof evObj.notes === 'string' ? evObj.notes.trim().slice(0, 1500) : '',
+        ...(typeof evObj.clientId === 'string' && evObj.clientId
+          ? { clientId: evObj.clientId.slice(0, 128) }
+          : {}),
+        ...(typeof evObj.clientAccountCode === 'string' && evObj.clientAccountCode
+          ? { clientAccountCode: evObj.clientAccountCode.trim().slice(0, 60) }
+          : {}),
+        ...(typeof evObj.clientName === 'string' && evObj.clientName
+          ? { clientName: evObj.clientName.trim().slice(0, 120) }
+          : {}),
+        ...(typeof evObj.clientType === 'string' && evObj.clientType
+          ? { clientType: evObj.clientType.trim().slice(0, 40) }
+          : {}),
+        ...(typeof evObj.clientTypeCustom === 'string' && evObj.clientTypeCustom
+          ? { clientTypeCustom: evObj.clientTypeCustom.trim().slice(0, 60) }
+          : {}),
+        ...(typeof evObj.clientPhone === 'string' && evObj.clientPhone
+          ? { clientPhone: evObj.clientPhone.trim().slice(0, 30) }
+          : {}),
+        ...(typeof evObj.governorate === 'string' && evObj.governorate
+          ? { governorate: evObj.governorate.trim().slice(0, 40) }
+          : {}),
+        ...(typeof evObj.area === 'string' && evObj.area
+          ? { area: evObj.area.trim().slice(0, 140) }
+          : {}),
+        ...(transactions.length > 0 ? { transactions } : {}),
+        ...(serviceType ? { serviceType } : {}),
+        ...(typeof evObj.serviceTypeCustom === 'string' && evObj.serviceTypeCustom
+          ? { serviceTypeCustom: evObj.serviceTypeCustom.trim().slice(0, 100) }
+          : {}),
+        voiceMedia,
+        photoMedia,
+        videoMedia,
+      });
+    }
+
+    const journeyRef = db.collection('journeys').doc(journeyId);
+    const existingSnap = await journeyRef.get();
+
+    if (existingSnap.exists) {
+      const existingData = existingSnap.data() as JourneyDoc;
+      if (existingData.repId !== me.id) {
+        res.status(403).json({ error: 'لا تملك صلاحية تعديل هذه الرحلة.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        id: journeyId,
+        tripCode: existingData.tripCode,
+        alreadyExists: true,
+      });
+      return;
+    }
+
+    const tripCode = await allocateUniqueTripCode(db);
+    const assignedSupervisorId = me.role === 'rep' ? me.supervisorId || null : me.id;
+    const assignedAccountantId = me.role === 'rep' ? me.accountantId || null : null;
+    const governorate =
+      typeof body.governorate === 'string' && body.governorate.trim()
+        ? body.governorate.trim().slice(0, 40)
+        : me.governorate || 'دمشق';
+
+    const journeyDoc: JourneyDoc = {
+      id: journeyId,
+      tripCode,
+      repId: me.id,
+      repName: me.fullName,
+      supervisorId: assignedSupervisorId,
+      accountantId: assignedAccountantId,
+      governorate,
+      startedAtIso: startPoint.timestampIso,
+      endedAtIso: endPoint?.timestampIso || now,
+      startPoint,
+      startVoiceMedia,
+      endPoint,
+      endVoiceMedia,
+      events,
+      eventCount: events.length,
+      audioCount,
+      photoCount,
+      videoCount,
+      gpsCount,
+      reviewStatus: 'pending',
+      supervisorNotes: '',
+      reviewedBy: '',
+      reviewedAtIso: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await journeyRef.set(journeyDoc);
+
+    const ntfTitle = `رحلة ميدانية جديدة (${tripCode})`;
+    const ntfBody = `أنهى المندوب ${me.fullName} رحلته الميدانية (${events.length} حركات مسجلة) في ${governorate}. اضغط لعرض التفاصيل.`;
+
+    const notifyTargets = new Set<string>();
+    if (assignedSupervisorId && assignedSupervisorId !== me.id) {
+      notifyTargets.add(assignedSupervisorId);
+    }
+    if (assignedAccountantId && assignedAccountantId !== me.id) {
+      notifyTargets.add(assignedAccountantId);
+    }
+    for (const targetUserId of notifyTargets) {
+      await addNotification(db, targetUserId, ntfTitle, ntfBody, 'new_journey', journeyId);
+    }
+
+    res.status(201).json({ ok: true, id: journeyId, tripCode });
+  })
+);
+
+app.post(
+  '/api/journeys/:id/media',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const journeyId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const journeyRef = db.collection('journeys').doc(journeyId);
+    const journeySnap = await journeyRef.get();
+    if (!journeySnap.exists) {
+      res.status(404).json({ error: 'الرحلة غير موجودة.' });
+      return;
+    }
+    const journeyData = journeySnap.data() as JourneyDoc;
+    if (journeyData.repId !== me.id) {
+      res.status(403).json({ error: 'لا تملك صلاحية رفع وسائط لهذه الرحلة.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const mediaId =
+      typeof body.mediaId === 'string'
+        ? body.mediaId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
+        : '';
+    const kind: 'voice' | 'photo' | 'video' =
+      body.kind === 'photo' ? 'photo' : body.kind === 'video' ? 'video' : 'voice';
+    const dataUrl = typeof body.dataUrl === 'string' ? body.dataUrl : '';
+
+    if (
+      !mediaId ||
+      !dataUrl ||
+      dataUrl.length > 4500000 ||
+      !/^data:(image|audio|video)\/[a-zA-Z0-9.+-]+(?:;[^,]*)?,/.test(dataUrl)
+    ) {
+      res.status(400).json({ error: 'ملف الوسائط غير صالح أو تجاوز الحد الأقصى المسموح.' });
+      return;
+    }
+
+    const mediaRef = journeyRef.collection('media').doc(mediaId);
+    const existingMedia = await mediaRef.get();
+    if (existingMedia.exists) {
+      res.json({ ok: true, mediaId, alreadyExists: true });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType.slice(0, 80) : '';
+    const durationSec = Math.max(0, Math.min(3600, Math.round(Number(body.durationSec) || 0)));
+    const caption = typeof body.caption === 'string' ? body.caption.trim().slice(0, 200) : '';
+
+    const CHUNK_SIZE = 650000;
+    if (dataUrl.length <= 700000) {
+      await mediaRef.set({
+        id: mediaId,
+        journeyId,
+        repId: me.id,
+        kind,
+        mimeType,
+        durationSec,
+        caption,
+        chunkCount: 0,
+        dataUrl,
+        createdAt: now,
+      });
+    } else {
+      const chunks: string[] = [];
+      for (let i = 0; i < dataUrl.length; i += CHUNK_SIZE) {
+        chunks.push(dataUrl.slice(i, i + CHUNK_SIZE));
+      }
+      await mediaRef.set({
+        id: mediaId,
+        journeyId,
+        repId: me.id,
+        kind,
+        mimeType,
+        durationSec,
+        caption,
+        chunkCount: chunks.length,
+        dataUrl: '',
+        createdAt: now,
+      });
+      const batch = db.batch();
+      chunks.forEach((chunkData, idx) => {
+        const chunkRef = mediaRef.collection('chunks').doc(String(idx).padStart(4, '0'));
+        batch.set(chunkRef, { index: idx, data: chunkData });
+      });
+      await batch.commit();
+    }
+
+    res.status(201).json({ ok: true, mediaId });
+  })
+);
+
+app.get(
+  '/api/journeys/:id/media/:mediaId',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const journeyId = String(req.params.id || '').trim();
+    const mediaId = String(req.params.mediaId || '').trim();
+    const db = getDb();
+
+    // Handle legacy visit_report media transparently
+    if (mediaId.startsWith('legacy_')) {
+      const legSnap = await db.collection('visit_reports').doc(journeyId).get();
+      if (!legSnap.exists) {
+        res.status(404).json({ error: 'التقرير غير موجود.' });
+        return;
+      }
+      const leg = legSnap.data() as VisitReportDoc;
+      const allowed =
+        me.role === 'admin' ||
+        leg.repId === me.id ||
+        (me.role === 'supervisor' && leg.supervisorId === me.id) ||
+        (me.role === 'accountant' && leg.accountantId === me.id);
+      if (!allowed) {
+        res.status(403).json({ error: 'غير مصرح.' });
+        return;
+      }
+      if (mediaId === 'legacy_voice_primary') {
+        const vSnap = await db
+          .collection('visit_reports')
+          .doc(journeyId)
+          .collection('voice_notes')
+          .doc('primary')
+          .get();
+        if (!vSnap.exists) {
+          res.status(404).json({ error: 'الملف الصوتي غير موجود.' });
+          return;
+        }
+        const v = vSnap.data() || {};
+        res.json({
+          mediaId,
+          kind: 'voice',
+          mimeType: String(v.mimeType || 'audio/webm'),
+          durationSec: Number(v.durationSec) || 0,
+          caption: 'تسجيل صوتي',
+          dataUrl: String(v.dataUrl || ''),
+        });
+        return;
+      }
+      if (mediaId.startsWith('legacy_photo_')) {
+        const idx = Number(mediaId.replace('legacy_photo_', '')) || 0;
+        const pSnap = await db
+          .collection('visit_reports')
+          .doc(journeyId)
+          .collection('photos')
+          .get();
+        const pDoc = pSnap.docs[idx];
+        if (!pDoc) {
+          res.status(404).json({ error: 'الصورة غير موجودة.' });
+          return;
+        }
+        const p = pDoc.data() || {};
+        res.json({
+          mediaId,
+          kind: 'photo',
+          mimeType: 'image/jpeg',
+          durationSec: 0,
+          caption: String(p.caption || ''),
+          dataUrl: String(p.dataUrl || ''),
+        });
+        return;
+      }
+    }
+
+    const journeySnap = await db.collection('journeys').doc(journeyId).get();
+    if (!journeySnap.exists) {
+      res.status(404).json({ error: 'الرحلة غير موجودة.' });
+      return;
+    }
+    const j = journeySnap.data() as JourneyDoc;
+    const allowed =
+      me.role === 'admin' ||
+      j.repId === me.id ||
+      (me.role === 'supervisor' && j.supervisorId === me.id) ||
+      (me.role === 'accountant' && j.accountantId === me.id);
+    if (!allowed) {
+      res.status(403).json({ error: 'غير مصرح بالوصول إلى وسائط هذه الرحلة.' });
+      return;
+    }
+
+    const mediaRef = db.collection('journeys').doc(journeyId).collection('media').doc(mediaId);
+    const mediaSnap = await mediaRef.get();
+    if (!mediaSnap.exists) {
+      res.status(404).json({ error: 'ملف الوسائط غير موجود.' });
+      return;
+    }
+    const mData = mediaSnap.data() || {};
+    let fullDataUrl = String(mData.dataUrl || '');
+    const chunkCount = Number(mData.chunkCount) || 0;
+    if (chunkCount > 0) {
+      const chunksSnap = await mediaRef.collection('chunks').get();
+      const sorted = chunksSnap.docs
+        .map((c) => ({ index: Number(c.data()?.index) || 0, data: String(c.data()?.data || '') }))
+        .sort((a, b) => a.index - b.index);
+      fullDataUrl = sorted.map((c) => c.data).join('');
+    }
+
+    res.json({
+      mediaId,
+      kind: String(mData.kind || 'voice'),
+      mimeType: String(mData.mimeType || ''),
+      durationSec: Number(mData.durationSec) || 0,
+      caption: String(mData.caption || ''),
+      dataUrl: fullDataUrl,
+    });
+  })
+);
+
+app.patch(
+  '/api/journeys/:id/review',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const journeyId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const jRef = db.collection('journeys').doc(journeyId);
+    const jSnap = await jRef.get();
+    const targetRef = jSnap.exists ? jRef : db.collection('visit_reports').doc(journeyId);
+    const targetSnap = jSnap.exists ? jSnap : await targetRef.get();
+
+    if (!targetSnap.exists) {
+      res.status(404).json({ error: 'الرحلة غير موجودة.' });
+      return;
+    }
+    const docData = targetSnap.data() as {
+      repId: string;
+      supervisorId?: string | null;
+      tripCode?: string;
+      clientName?: string;
+    };
+
+    const allowed =
+      me.role === 'admin' || (me.role === 'supervisor' && docData.supervisorId === me.id);
+    if (!allowed) {
+      res.status(403).json({ error: 'يمكن للمشرف المسؤول أو مدير النظام فقط مراجعة هذه الرحلة.' });
+      return;
+    }
+
+    const reviewStatus: 'pending' | 'approved' =
+      req.body?.reviewStatus === 'approved' ? 'approved' : 'pending';
+    const supervisorNotes =
+      typeof req.body?.supervisorNotes === 'string'
+        ? req.body.supervisorNotes.trim().slice(0, 1000)
+        : '';
+    const now = new Date().toISOString();
+
+    await targetRef.update({
+      reviewStatus,
+      supervisorNotes,
+      reviewedBy: me.fullName,
+      reviewedAtIso: now,
+      updatedAt: now,
+    });
+
+    const label = docData.tripCode || docData.clientName || journeyId.slice(-6);
+    const statusAr =
+      reviewStatus === 'approved' ? 'تم اعتماد الرحلة' : 'الرحلة بانتظار المراجعة';
+    await addNotification(
+      db,
+      docData.repId,
+      `${statusAr}: ${label}`,
+      supervisorNotes
+        ? `ملاحظة ${me.fullName}: ${supervisorNotes}`
+        : `تمت مراجعة الرحلة بواسطة ${me.fullName}.`,
+      'journey_reviewed',
+      journeyId
+    );
+
+    res.json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/journeys/:id',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const journeyId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const jRef = db.collection('journeys').doc(journeyId);
+    const jSnap = await jRef.get();
+
+    if (jSnap.exists) {
+      const j = jSnap.data() as JourneyDoc;
+      const allowed =
+        me.role === 'admin' ||
+        (me.role === 'supervisor' && j.supervisorId === me.id) ||
+        (j.repId === me.id && j.reviewStatus === 'pending');
+      if (!allowed) {
+        res.status(403).json({ error: 'لا تملك صلاحية حذف هذه الرحلة.' });
+        return;
+      }
+
+      const mediaSnap = await jRef.collection('media').get();
+      for (const mDoc of mediaSnap.docs) {
+        const chunksSnap = await mDoc.ref.collection('chunks').get();
+        if (!chunksSnap.empty) {
+          const cBatch = db.batch();
+          for (const cDoc of chunksSnap.docs) {
+            cBatch.delete(cDoc.ref);
+          }
+          await cBatch.commit();
+        }
+        await mDoc.ref.delete();
+      }
+      await jRef.delete();
+      res.json({ ok: true });
+      return;
+    }
+
+    const rRef = db.collection('visit_reports').doc(journeyId);
+    const rSnap = await rRef.get();
+    if (!rSnap.exists) {
+      res.status(404).json({ error: 'الرحلة غير موجودة.' });
+      return;
+    }
+    const r = rSnap.data() as VisitReportDoc;
+    const allowed =
+      me.role === 'admin' ||
+      (me.role === 'supervisor' && r.supervisorId === me.id) ||
+      (r.repId === me.id && r.reviewStatus === 'pending');
+    if (!allowed) {
+      res.status(403).json({ error: 'لا تملك صلاحية حذف هذا التقرير.' });
+      return;
+    }
+    const [photosSnap, voiceSnap] = await Promise.all([
+      rRef.collection('photos').get(),
+      rRef.collection('voice_notes').get(),
+    ]);
+    const batch = db.batch();
+    for (const pDoc of photosSnap.docs) batch.delete(pDoc.ref);
+    for (const vDoc of voiceSnap.docs) batch.delete(vDoc.ref);
+    batch.delete(rRef);
+    await batch.commit();
     res.json({ ok: true });
   })
 );

@@ -458,6 +458,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
         effectiveClientId = newClientId;
         const newClient: LocalOutboxClient = {
           id: newClientId,
+          accountCode: '',
           repId: user.uid,
           repName: user.fullName,
           supervisorId: user.supervisorId || null,
@@ -469,6 +470,7 @@ export const VisitForm: React.FC<VisitFormProps> = ({
           clientPhone: clientPhone.trim().slice(0, 30),
           governorate,
           area: area.trim().slice(0, 100),
+          debtBalanceUsd: 0,
           hasGps: false,
           gpsLat: 0,
           gpsLng: 0,

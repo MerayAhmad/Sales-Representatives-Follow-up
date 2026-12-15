@@ -1,6 +1,8 @@
 import type {
   ClientRecord,
+  JourneyReport,
   LocalOutboxClient,
+  LocalOutboxJourney,
   LocalOutboxReport,
   UserProfile,
   VisitPhotoDraft,
@@ -8,12 +10,14 @@ import type {
 } from '../types/field';
 
 const DB_NAME = 'akbaytara_offline_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_OUTBOX = 'outbox';
 const STORE_SESSION = 'session_cache';
 const STORE_REPORTS = 'reports_cache';
 const STORE_CLIENTS_OUTBOX = 'clients_outbox';
 const STORE_CLIENTS_CACHE = 'clients_cache';
+const STORE_JOURNEYS_OUTBOX = 'journeys_outbox';
+const STORE_JOURNEYS_CACHE = 'journeys_cache';
 
 function openOfflineDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -34,6 +38,12 @@ function openOfflineDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_CLIENTS_CACHE)) {
         db.createObjectStore(STORE_CLIENTS_CACHE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_JOURNEYS_OUTBOX)) {
+        db.createObjectStore(STORE_JOURNEYS_OUTBOX, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_JOURNEYS_CACHE)) {
+        db.createObjectStore(STORE_JOURNEYS_CACHE, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -256,6 +266,96 @@ export function generateClientRecordId(uid: string): string {
   const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'rep';
   const rand = Math.random().toString(36).slice(2, 8);
   return `cli_${safeUid}_${Date.now()}_${rand}`;
+}
+
+export function generateJourneyId(uid: string): string {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'rep';
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `jr_${safeUid}_${Date.now()}_${rand}`;
+}
+
+export function generateJourneyEventId(): string {
+  return `ev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function generateMediaId(prefix = 'med'): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export async function saveOutboxJourney(journey: LocalOutboxJourney): Promise<void> {
+  const db = await openOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_JOURNEYS_OUTBOX, 'readwrite');
+    tx.objectStore(STORE_JOURNEYS_OUTBOX).put(journey);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getOutboxJourneys(repId?: string): Promise<LocalOutboxJourney[]> {
+  try {
+    const db = await openOfflineDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_JOURNEYS_OUTBOX, 'readonly');
+      const req = tx.objectStore(STORE_JOURNEYS_OUTBOX).getAll();
+      req.onsuccess = () => {
+        const items = (req.result as LocalOutboxJourney[]) || [];
+        const filtered = repId ? items.filter((j) => j.repId === repId) : items;
+        filtered.sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
+        resolve(filtered);
+      };
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteOutboxJourney(journeyId: string): Promise<void> {
+  const db = await openOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_JOURNEYS_OUTBOX, 'readwrite');
+    tx.objectStore(STORE_JOURNEYS_OUTBOX).delete(journeyId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function cacheSyncedJourneys(journeys: JourneyReport[]): Promise<void> {
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_JOURNEYS_CACHE, 'readwrite');
+      const store = tx.objectStore(STORE_JOURNEYS_CACHE);
+      store.clear();
+      for (const j of journeys) {
+        store.put(j);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Non-fatal cache error
+  }
+}
+
+export async function getCachedSyncedJourneys(repId?: string): Promise<JourneyReport[]> {
+  try {
+    const db = await openOfflineDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_JOURNEYS_CACHE, 'readonly');
+      const req = tx.objectStore(STORE_JOURNEYS_CACHE).getAll();
+      req.onsuccess = () => {
+        const items = (req.result as JourneyReport[]) || [];
+        const filtered = repId ? items.filter((j) => j.repId === repId) : items;
+        filtered.sort((a, b) => b.startedAtIso.localeCompare(a.startedAtIso));
+        resolve(filtered);
+      };
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
 }
 
 export async function compressImageToDataUrl(file: File, caption = ''): Promise<VisitPhotoDraft> {

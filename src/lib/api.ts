@@ -1,4 +1,10 @@
-import type { AppNotification, ClientRecord, UserProfile, VisitReport } from '../types/field';
+import type {
+  AppNotification,
+  ClientRecord,
+  JourneyReport,
+  UserProfile,
+  VisitReport,
+} from '../types/field';
 
 // Session Bearer token held strictly in JS memory (never in localStorage or sessionStorage)
 // Persistent login across app closes relies on the server-set HttpOnly session cookie.
@@ -211,6 +217,13 @@ export async function fetchReportById(reportId: string): Promise<VisitReport> {
   return data.report;
 }
 
+export async function fetchJourneyById(journeyId: string): Promise<JourneyReport> {
+  const data = await apiFetch<{ journey: JourneyReport }>(
+    `/api/journeys/${encodeURIComponent(journeyId)}`
+  );
+  return data.journey;
+}
+
 export async function fetchAdminUsers(): Promise<UserProfile[]> {
   const data = await apiFetch<{ users: Record<string, unknown>[] }>('/api/admin/users');
   return (data.users || []).map(normalizeServerUser);
@@ -251,11 +264,14 @@ export async function fetchClients(scope: 'role' | 'mine' = 'role'): Promise<Cli
 
 export async function syncClientRecord(payload: {
   id: string;
+  accountCode?: string;
   clientName: string;
   clientType: string;
+  clientTypeCustom?: string;
   clientPhone: string;
   governorate: string;
   area: string;
+  debtBalanceUsd?: number;
   hasGps: boolean;
   gpsLat: number;
   gpsLng: number;
@@ -267,6 +283,55 @@ export async function syncClientRecord(payload: {
     body: JSON.stringify(payload),
   });
   return data.client;
+}
+
+export async function downloadClientsExcelTemplate(): Promise<void> {
+  const headers = new Headers();
+  headers.set('X-Requested-With', 'akbaytara-spa');
+  if (inMemoryToken) {
+    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  }
+  const res = await fetch('/api/admin/clients/template', {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, 'تعذر تحميل قالب الإكسيل من الخادم.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'akbaytara_clients_template.xlsx';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export interface ExcelImportResult {
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  warnings: string[];
+}
+
+export async function importClientsExcel(file: File): Promise<ExcelImportResult> {
+  if (file.size > 5 * 1024 * 1024) {
+    throw new ApiError(400, 'حجم ملف الإكسيل يجب ألا يتجاوز ٥ ميغابايت.');
+  }
+  const base64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('تعذر قراءة ملف الإكسيل.'));
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.readAsDataURL(file);
+  });
+
+  return apiFetch('/api/admin/clients/import', {
+    method: 'POST',
+    body: JSON.stringify({ fileName: file.name, base64 }),
+  });
 }
 
 export async function updateAdminProfile(payload: {

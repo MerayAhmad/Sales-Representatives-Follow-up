@@ -2,459 +2,125 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Account profile for System Admin, field sales supervisor, or field representative.",
+      "description": "Account profile for System Admin, field sales supervisor, accountant, or field representative.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "description": "Unique user ID",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "username": {
-          "type": "string",
-          "description": "Normalized unique login username",
-          "minLength": 3,
-          "maxLength": 40
-        },
-        "passwordHash": {
-          "type": "string",
-          "description": "Server-side scrypt password hash",
-          "maxLength": 300
-        },
-        "fullName": {
-          "type": "string",
-          "description": "Full Arabic or Latin name",
-          "minLength": 2,
-          "maxLength": 100
-        },
-        "phone": {
-          "type": "string",
-          "description": "Optional mobile phone number",
-          "maxLength": 30
-        },
-        "email": {
-          "type": "string",
-          "description": "Optional email address",
-          "maxLength": 150
-        },
-        "governorate": {
-          "type": "string",
-          "description": "Assigned Syrian governorate",
-          "maxLength": 40
-        },
-        "territory": {
-          "type": "string",
-          "description": "Optional city, district, or route code",
-          "maxLength": 100
-        },
-        "role": {
-          "type": "string",
-          "enum": ["admin", "supervisor", "accountant", "rep"],
-          "description": "Access control role"
-        },
-        "status": {
-          "type": "string",
-          "enum": ["pending", "active", "rejected", "suspended"],
-          "description": "Approval status controlled by System Admin"
-        },
-        "supervisorId": {
-          "type": "string",
-          "description": "Assigned supervisor user ID for field reps",
-          "maxLength": 128
-        },
-        "accountantId": {
-          "type": "string",
-          "description": "Assigned accountant user ID for field reps",
-          "maxLength": 128
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "passwordHash": { "type": "string", "maxLength": 300 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "email": { "type": "string", "maxLength": 150 },
+        "governorate": { "type": "string", "maxLength": 40 },
+        "territory": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "supervisor", "accountant", "rep"] },
+        "status": { "type": "string", "enum": ["pending", "active", "rejected", "suspended"] },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "accountantId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "username", "passwordHash", "fullName", "governorate", "role", "status", "createdAt", "updatedAt"]
     },
     "ClientProfile": {
       "title": "ClientProfile",
-      "description": "Permanent basic customer profile created by a field rep and scoped by rep, supervisor, and accountant.",
+      "description": "Permanent customer profile created by a field rep or imported by admin, scoped by rep, supervisor, and accountant.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "repId": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "repName": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 100
-        },
-        "supervisorId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "accountantId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "clientName": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 120
-        },
-        "clientType": {
-          "type": "string",
-          "enum": ["doctor", "breeder", "pharmacy"]
-        },
-        "clientPhone": {
-          "type": "string",
-          "maxLength": 30
-        },
-        "governorate": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 40
-        },
-        "area": {
-          "type": "string",
-          "maxLength": 100
-        },
-        "hasGps": {
-          "type": "boolean"
-        },
-        "gpsLat": {
-          "type": "number"
-        },
-        "gpsLng": {
-          "type": "number"
-        },
-        "gpsAccuracy": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountCode": { "type": "string", "maxLength": 64 },
+        "repId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "repName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "accountantId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "clientType": { "type": "string", "enum": ["doctor", "breeder", "pharmacy", "other"] },
+        "clientTypeCustom": { "type": "string", "maxLength": 80 },
+        "clientPhone": { "type": "string", "maxLength": 30 },
+        "governorate": { "type": "string", "maxLength": 40 },
+        "area": { "type": "string", "maxLength": 100 },
+        "debtBalanceUsd": { "type": "number" },
+        "hasGps": { "type": "boolean" },
+        "gpsLat": { "type": "number" },
+        "gpsLng": { "type": "number" },
+        "gpsAccuracy": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "repId", "repName", "clientName", "clientType", "governorate", "hasGps", "createdAt", "updatedAt"]
+      "required": ["id", "repId", "repName", "clientName", "clientType", "createdAt", "updatedAt"]
     },
     "AppNotification": {
       "title": "AppNotification",
-      "description": "In-app notification for approvals, assignments, and visit report reviews.",
+      "description": "In-app notification for approvals, assignments, and journey reviews.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "user_id": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "title": {
-          "type": "string",
-          "maxLength": 140
-        },
-        "body": {
-          "type": "string",
-          "maxLength": 500
-        },
-        "type": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "report_id": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "is_read": {
-          "type": "number"
-        },
-        "created_at": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 140 },
+        "body": { "type": "string", "maxLength": 500 },
+        "type": { "type": "string", "maxLength": 64 },
+        "report_id": { "type": "string", "maxLength": 128 },
+        "is_read": { "type": "number" },
+        "created_at": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "user_id", "title", "body", "type", "is_read", "created_at"]
     },
-    "VisitReport": {
-      "title": "VisitReport",
-      "description": "Field visit report or personal stop notice collected by a field representative and scoped to assigned supervisor and accountant.",
+    "Journey": {
+      "title": "Journey",
+      "description": "End-to-end field trip recorded by a representative and routed strictly to assigned supervisor and accountant.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "clientReportId": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "clientId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "repId": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "repName": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 100
-        },
-        "supervisorId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "accountantId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "reportCategory": {
-          "type": "string",
-          "enum": ["visit", "personal_stop"]
-        },
-        "visitOutcomeType": {
-          "type": "string",
-          "enum": ["with_financial", "without_financial", ""]
-        },
-        "noFinancialReasons": {
-          "type": "array",
-          "description": "Selected no-financial reasons (client_present_no_financial, client_absent, shop_closed)"
-        },
-        "governorate": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 40
-        },
-        "area": {
-          "type": "string",
-          "maxLength": 100
-        },
-        "clientName": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 120
-        },
-        "clientType": {
-          "type": "string",
-          "enum": ["doctor", "breeder", "pharmacy", "vet_pharmacy", "poultry_farm", "livestock_farm", "vet_clinic", "distributor"]
-        },
-        "clientPhone": {
-          "type": "string",
-          "maxLength": 30
-        },
-        "financialTypes": {
-          "type": "array",
-          "description": "Selected financial transaction types (cash_invoice, credit_invoice, account_invoice)"
-        },
-        "invoiceAmount": {
-          "type": "number"
-        },
-        "invoiceCurrency": {
-          "type": "string",
-          "enum": ["SYP", "USD"]
-        },
-        "hasVoiceNote": {
-          "type": "boolean"
-        },
-        "voiceNoteDurationSec": {
-          "type": "number"
-        },
-        "voiceNoteCategory": {
-          "type": "string",
-          "enum": ["technical", "financial", "both", ""]
-        },
-        "orderValueSyp": {
-          "type": "number"
-        },
-        "notes": {
-          "type": "string",
-          "maxLength": 1500
-        },
-        "hasGps": {
-          "type": "boolean"
-        },
-        "gpsLat": {
-          "type": "number"
-        },
-        "gpsLng": {
-          "type": "number"
-        },
-        "gpsAccuracy": {
-          "type": "number"
-        },
-        "photoCount": {
-          "type": "number"
-        },
-        "visitedAtIso": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "reviewStatus": {
-          "type": "string",
-          "enum": ["pending", "approved", "follow_up"]
-        },
-        "supervisorNotes": {
-          "type": "string",
-          "maxLength": 1000
-        },
-        "reviewedBy": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "reviewedAtIso": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "maxLength": 128 },
+        "tripCode": { "type": "string", "maxLength": 64 },
+        "repId": { "type": "string", "maxLength": 128 },
+        "repName": { "type": "string", "maxLength": 100 },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "accountantId": { "type": "string", "maxLength": 128 },
+        "governorate": { "type": "string", "maxLength": 40 },
+        "startedAtIso": { "type": "string", "maxLength": 40 },
+        "endedAtIso": { "type": "string", "maxLength": 40 },
+        "startPoint": { "type": "object" },
+        "endPoint": { "type": "object" },
+        "events": { "type": "array" },
+        "eventCount": { "type": "number" },
+        "audioCount": { "type": "number" },
+        "photoCount": { "type": "number" },
+        "videoCount": { "type": "number" },
+        "gpsCount": { "type": "number" },
+        "reviewStatus": { "type": "string", "enum": ["pending", "approved"] },
+        "supervisorNotes": { "type": "string", "maxLength": 1000 },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewedAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "id",
-        "clientReportId",
-        "repId",
-        "repName",
-        "governorate",
-        "clientName",
-        "clientType",
-        "financialTypes",
-        "invoiceAmount",
-        "invoiceCurrency",
-        "hasVoiceNote",
-        "hasGps",
-        "photoCount",
-        "visitedAtIso",
-        "reviewStatus",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "VisitPhoto": {
-      "title": "VisitPhoto",
-      "description": "Compressed field photo attached to a visit report.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "reportId": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "repId": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "dataUrl": {
-          "type": "string",
-          "maxLength": 380000
-        },
-        "caption": {
-          "type": "string",
-          "maxLength": 200
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["id", "reportId", "repId", "dataUrl", "caption", "createdAt"]
-    },
-    "VisitVoiceNote": {
-      "title": "VisitVoiceNote",
-      "description": "Recorded technical or financial audio note attached to a visit report.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "reportId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "repId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "dataUrl": {
-          "type": "string",
-          "maxLength": 900000
-        },
-        "mimeType": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "durationSec": {
-          "type": "number"
-        },
-        "category": {
-          "type": "string",
-          "enum": ["technical", "financial", "both"]
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["id", "reportId", "repId", "dataUrl", "mimeType", "durationSec", "category", "createdAt"]
+      "required": ["id", "tripCode", "repId", "repName", "startedAtIso", "endedAtIso", "reviewStatus", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User accounts managed via server-side RBAC for admins, supervisors, and field reps."
+      "description": "User accounts managed via server-side RBAC."
     },
     "/clients/{clientId}": {
       "schema": { "$ref": "#/entities/ClientProfile" },
-      "description": "Permanent client directory created by field reps, scoped by rep and supervisor."
+      "description": "Permanent client directory created by field reps or imported by admin, scoped by rep, supervisor, and accountant."
     },
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/AppNotification" },
-      "description": "In-app notifications for account approvals, assignments, and report reviews."
+      "description": "In-app notifications for account approvals, assignments, and journey submissions."
+    },
+    "/journeys/{journeyId}": {
+      "schema": { "$ref": "#/entities/Journey" },
+      "description": "Completed field journeys submitted by representatives."
+    },
+    "/journeys/{journeyId}/media/{mediaId}": {
+      "schema": { "type": "object" },
+      "description": "Audio, scanned photos, and chunked short videos attached to journey events."
     },
     "/visit_reports/{reportId}": {
-      "schema": { "$ref": "#/entities/VisitReport" },
-      "description": "Field visit reports synced from mobile reps and scoped to assigned supervisors."
-    },
-    "/visit_reports/{reportId}/photos/{photoId}": {
-      "schema": { "$ref": "#/entities/VisitPhoto" },
-      "description": "Compressed field photos attached to a specific visit report."
-    },
-    "/visit_reports/{reportId}/voice_notes/{voiceId}": {
-      "schema": { "$ref": "#/entities/VisitVoiceNote" },
-      "description": "Audio voice note recorded by field rep for technical or financial details."
+      "schema": { "type": "object" },
+      "description": "Legacy single visit reports kept for historical compatibility."
     }
   }
 }

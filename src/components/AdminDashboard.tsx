@@ -1,45 +1,58 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Building2,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
+  Clock,
   Download,
+  Eye,
   FileSpreadsheet,
+  Image as ImageIcon,
   LayoutGrid,
   Link2,
   MapPin,
   Mic,
-  PauseCircle,
+  Navigation,
   Search,
   Settings,
   ShieldCheck,
+  Upload,
   UserCheck,
   Users,
+  Video,
   X,
 } from 'lucide-react';
-import { fetchAdminUsers, fetchClients, updateAdminProfile, updateAdminUser } from '../lib/api';
+import {
+  downloadClientsExcelTemplate,
+  fetchAdminUsers,
+  fetchClients,
+  importClientsExcel,
+  updateAdminProfile,
+  updateAdminUser,
+  type ExcelImportResult,
+} from '../lib/api';
 import { cacheUserProfile } from '../lib/offlineDb';
 import {
   exportClientsToCsv,
-  exportReportsToCsv,
-  exportReportsToJson,
-  fetchReports,
+  exportJourneysToCsv,
+  exportJourneysToJson,
+  fetchJourneys,
 } from '../lib/syncService';
-import { ReportDetailDrawer } from './ReportDetailDrawer';
+import { JourneyDetailDrawer } from './JourneyDetailDrawer';
 import {
   ACTIVE_CLIENT_TYPE_OPTIONS,
-  CLIENT_TYPE_LABELS,
-  CURRENCY_SHORT_LABELS,
-  FINANCIAL_TYPE_LABELS,
-  NO_FINANCIAL_REASON_LABELS,
+  formatClientTypeLabel,
   REVIEW_STATUS_LABELS,
   ROLE_LABELS,
   STATUS_LABELS,
   SYRIAN_GOVERNORATES,
   type ClientRecord,
+  type ClientType,
+  type JourneyReport,
+  type ReviewStatus,
   type UserProfile,
-  type VisitReport,
 } from '../types/field';
 
 interface AdminDashboardProps {
@@ -51,6 +64,18 @@ interface AdminDashboardProps {
 
 type AdminSection = 'requests' | 'linking' | 'clients' | 'accounts' | 'reports' | 'profile';
 
+function formatArabicDateLabel(dateKey: string): string {
+  if (!dateKey || dateKey === 'unknown') return 'تاريخ غير محدد';
+  const parsed = new Date(`${dateKey}T12:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) return dateKey;
+  return parsed.toLocaleDateString('ar-SY', {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+}
+
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   user,
   isOnline,
@@ -59,15 +84,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 }) => {
   const [section, setSection] = useState<AdminSection>('requests');
   const [users, setUsers] = useState<UserProfile[]>([]);
-  const [reports, setReports] = useState<VisitReport[]>([]);
+  const [journeys, setJourneys] = useState<JourneyReport[]>([]);
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [pendingSupervisorChoice, setPendingSupervisorChoice] = useState<Record<string, string>>({});
   const [pendingAccountantChoice, setPendingAccountantChoice] = useState<Record<string, string>>({});
-  const [selectedReport, setSelectedReport] = useState<VisitReport | null>(null);
+  const [selectedJourney, setSelectedJourney] = useState<JourneyReport | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+
+  // Excel template & import state
+  const [downloadingTemplate, setDownloadingTemplate] = useState(false);
+  const [importingExcel, setImportingExcel] = useState(false);
+  const [importSummary, setImportSummary] = useState<ExcelImportResult | null>(null);
+  const excelInputRef = useRef<HTMLInputElement | null>(null);
 
   // Admin Clients filter state
   const [clientSearch, setClientSearch] = useState('');
@@ -76,6 +107,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [clientTypeFilter, setClientTypeFilter] = useState('all');
   const [clientGovFilter, setClientGovFilter] = useState('all');
   const [expandedRepIds, setExpandedRepIds] = useState<Record<string, boolean>>({});
+
+  // Admin Journeys filter & 3-level hierarchy state (Supervisor -> Date -> Rep)
+  const [journeySearch, setJourneySearch] = useState('');
+  const [journeyStatusFilter, setJourneyStatusFilter] = useState<'all' | ReviewStatus>('all');
+  const [journeyGovFilter, setJourneyGovFilter] = useState('all');
+  const [expandedSupKeys, setExpandedSupKeys] = useState<Record<string, boolean>>({});
+  const [expandedSupDateKeys, setExpandedSupDateKeys] = useState<Record<string, boolean>>({});
+  const [expandedSupDateRepKeys, setExpandedSupDateRepKeys] = useState<Record<string, boolean>>({});
 
   // Admin own profile edit form state
   const [adminForm, setAdminForm] = useState({
@@ -108,13 +147,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!isOnline) return;
     setLoading(true);
     try {
-      const [uList, rList, cList] = await Promise.all([
+      const [uList, jList, cList] = await Promise.all([
         fetchAdminUsers(),
-        fetchReports('role'),
+        fetchJourneys('role'),
         fetchClients('role'),
       ]);
       setUsers(uList);
-      setReports(rList);
+      setJourneys(jList);
       setClients(cList);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'تعذر تحميل بيانات النظام.');
@@ -155,6 +194,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return map;
   }, [users]);
 
+  const repById = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    for (const u of allReps) map.set(u.id, u);
+    return map;
+  }, [allReps]);
+
   const repsForClientFilter = useMemo(() => {
     if (clientSupFilter === 'all') return allReps;
     if (clientSupFilter === 'unassigned') return allReps.filter((r) => !r.supervisorId);
@@ -172,7 +217,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (clientGovFilter !== 'all' && c.governorate !== clientGovFilter) return false;
       if (q) {
         const repLabel = c.repName || userNameById.get(c.repId) || '';
-        const hay = `${c.clientName} ${c.clientPhone} ${repLabel} ${c.supervisorName || ''} ${c.governorate} ${c.area}`.toLowerCase();
+        const hay = `${c.accountCode || ''} ${c.clientName} ${c.clientPhone} ${repLabel} ${c.supervisorName || ''} ${c.governorate} ${c.area}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -187,6 +232,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         repName: string;
         supervisorName: string;
         accountantName: string;
+        totalDebtUsd: number;
         clients: ClientRecord[];
       }
     >();
@@ -195,21 +241,147 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const repName = c.repName || userNameById.get(repId) || 'مندوب غير محدد';
       const supervisorName = c.supervisorName || 'غير مربوط بمشرف';
       const accountantName = c.accountantName || 'غير مربوط بمحاسب';
+      const debt = Number(c.debtBalanceUsd ?? 0);
       const existing = map.get(repId);
       if (existing) {
         existing.clients.push(c);
+        existing.totalDebtUsd += debt;
       } else {
         map.set(repId, {
           repId,
           repName,
           supervisorName,
           accountantName,
+          totalDebtUsd: debt,
           clients: [c],
         });
       }
     }
     return Array.from(map.values()).sort((a, b) => a.repName.localeCompare(b.repName, 'ar'));
   }, [filteredClients, userNameById]);
+
+  const filteredJourneys = useMemo(() => {
+    const q = journeySearch.trim().toLowerCase();
+    return journeys.filter((j) => {
+      if (journeyStatusFilter !== 'all' && j.reviewStatus !== journeyStatusFilter) return false;
+      if (journeyGovFilter !== 'all' && j.governorate !== journeyGovFilter) {
+        if (!j.events.some((ev) => ev.governorate === journeyGovFilter)) return false;
+      }
+      if (q) {
+        const eventsText = j.events
+          .map((ev) => `${ev.clientName || ''} ${ev.clientAccountCode || ''}`)
+          .join(' ');
+        const hay = `${j.tripCode} ${j.repName} ${j.supervisorName || ''} ${j.accountantName || ''} ${j.governorate} ${eventsText}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [journeys, journeySearch, journeyStatusFilter, journeyGovFilter]);
+
+  // 3-Level Nested Grouping: Supervisor -> Date (desc) -> Rep (with Accountant beside Rep)
+  const groupedJourneysHierarchy = useMemo(() => {
+    const supMap = new Map<
+      string,
+      {
+        supKey: string;
+        supName: string;
+        totalJourneys: number;
+        pendingCount: number;
+        datesMap: Map<
+          string,
+          {
+            dateKey: string;
+            totalJourneys: number;
+            repsMap: Map<
+              string,
+              {
+                repId: string;
+                repName: string;
+                accountantName: string;
+                journeys: JourneyReport[];
+              }
+            >;
+          }
+        >;
+      }
+    >();
+
+    for (const j of filteredJourneys) {
+      const repProfile = repById.get(j.repId);
+      const supId = j.supervisorId || repProfile?.supervisorId || 'unassigned';
+      const supName =
+        j.supervisorName ||
+        (supId !== 'unassigned' ? userNameById.get(supId) : '') ||
+        repProfile?.supervisorName ||
+        'بدون مشرف مسؤول';
+
+      let supEntry = supMap.get(supId);
+      if (!supEntry) {
+        supEntry = {
+          supKey: supId,
+          supName,
+          totalJourneys: 0,
+          pendingCount: 0,
+          datesMap: new Map(),
+        };
+        supMap.set(supId, supEntry);
+      }
+      supEntry.totalJourneys += 1;
+      if (j.reviewStatus === 'pending') supEntry.pendingCount += 1;
+
+      const dateKey = (j.startedAtIso || j.createdAt || '').slice(0, 10) || 'unknown';
+      let dateEntry = supEntry.datesMap.get(dateKey);
+      if (!dateEntry) {
+        dateEntry = {
+          dateKey,
+          totalJourneys: 0,
+          repsMap: new Map(),
+        };
+        supEntry.datesMap.set(dateKey, dateEntry);
+      }
+      dateEntry.totalJourneys += 1;
+
+      const repKey = j.repId || 'unknown';
+      let repEntry = dateEntry.repsMap.get(repKey);
+      if (!repEntry) {
+        const accountantName =
+          j.accountantName ||
+          (repProfile?.accountantId ? userNameById.get(repProfile.accountantId) : '') ||
+          repProfile?.accountantName ||
+          'غير مربوط بمحاسب';
+        repEntry = {
+          repId: repKey,
+          repName: j.repName || userNameById.get(repKey) || 'مندوب غير محدد',
+          accountantName,
+          journeys: [],
+        };
+        dateEntry.repsMap.set(repKey, repEntry);
+      }
+      repEntry.journeys.push(j);
+    }
+
+    return Array.from(supMap.values())
+      .sort((a, b) => {
+        if (a.supKey === 'unassigned') return 1;
+        if (b.supKey === 'unassigned') return -1;
+        return a.supName.localeCompare(b.supName, 'ar');
+      })
+      .map((s) => ({
+        supKey: s.supKey,
+        supName: s.supName,
+        totalJourneys: s.totalJourneys,
+        pendingCount: s.pendingCount,
+        dates: Array.from(s.datesMap.values())
+          .sort((a, b) => b.dateKey.localeCompare(a.dateKey))
+          .map((d) => ({
+            dateKey: d.dateKey,
+            totalJourneys: d.totalJourneys,
+            reps: Array.from(d.repsMap.values()).sort((a, b) =>
+              a.repName.localeCompare(b.repName, 'ar')
+            ),
+          })),
+      }));
+  }, [filteredJourneys, repById, userNameById]);
 
   const toggleRepGroup = (repId: string) => {
     setExpandedRepIds((prev) => ({ ...prev, [repId]: !prev[repId] }));
@@ -221,6 +393,62 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       next[grp.repId] = expand;
     }
     setExpandedRepIds(next);
+  };
+
+  const setAllJourneyHierarchyExpanded = (expand: boolean) => {
+    const nextSup: Record<string, boolean> = {};
+    const nextDate: Record<string, boolean> = {};
+    const nextRep: Record<string, boolean> = {};
+    for (const sup of groupedJourneysHierarchy) {
+      nextSup[sup.supKey] = expand;
+      for (const dt of sup.dates) {
+        const dKey = `${sup.supKey}__${dt.dateKey}`;
+        nextDate[dKey] = expand;
+        for (const r of dt.reps) {
+          nextRep[`${dKey}__${r.repId}`] = expand;
+        }
+      }
+    }
+    setExpandedSupKeys(nextSup);
+    setExpandedSupDateKeys(nextDate);
+    setExpandedSupDateRepKeys(nextRep);
+  };
+
+  const handleDownloadTemplate = async () => {
+    setActionError(null);
+    setFeedbackMsg(null);
+    setDownloadingTemplate(true);
+    try {
+      await downloadClientsExcelTemplate();
+      setFeedbackMsg('تم توليد وتحميل قالب إكسيل للعملاء بنجاح.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر تحميل قالب إكسيل.');
+    } finally {
+      setDownloadingTemplate(false);
+    }
+  };
+
+  const handleExcelFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setActionError(null);
+    setFeedbackMsg(null);
+    setImportSummary(null);
+    setImportingExcel(true);
+    try {
+      const res = await importClientsExcel(file);
+      setImportSummary(res);
+      setFeedbackMsg(
+        `تم استيراد ملف إكسيل بنجاح: أُضيف ${res.createdCount} عميل جديد، وحُدّث ${res.updatedCount} عميل.`
+      );
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر استيراد ملف إكسيل.');
+    } finally {
+      setImportingExcel(false);
+    }
   };
 
   const handleApprovePending = async (target: UserProfile) => {
@@ -330,6 +558,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   return (
     <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-6 px-4 py-6 sm:px-6 lg:flex-row">
+      <input
+        ref={excelInputRef}
+        type="file"
+        accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        onChange={handleExcelFileSelected}
+        className="hidden"
+      />
+
       {/* Admin Sidebar */}
       <aside className="w-full shrink-0 lg:w-64">
         <div className="rounded-2xl border border-slate-200 bg-white p-3">
@@ -404,7 +640,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }`}
             >
               <LayoutGrid className="h-4 w-4 shrink-0" />
-              <span>كل التقارير ({reports.length})</span>
+              <span>كل الرحلات ({journeys.length})</span>
             </button>
 
             <button
@@ -428,17 +664,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="mt-4 hidden border-t border-slate-100 pt-4 lg:block space-y-2 px-1">
               <button
                 type="button"
-                disabled={reports.length === 0}
-                onClick={() => exportReportsToCsv(reports)}
+                disabled={filteredJourneys.length === 0}
+                onClick={() => exportJourneysToCsv(filteredJourneys)}
                 className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
               >
                 <FileSpreadsheet className="h-4 w-4" />
-                <span>تصدير CSV لـ Excel</span>
+                <span>تصدير الرحلات CSV</span>
               </button>
               <button
                 type="button"
-                disabled={reports.length === 0}
-                onClick={() => exportReportsToJson(reports)}
+                disabled={filteredJourneys.length === 0}
+                onClick={() => exportJourneysToJson(filteredJourneys)}
                 className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
               >
                 <Download className="h-4 w-4" />
@@ -448,14 +684,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
 
           {section === 'clients' && (
-            <div className="mt-4 hidden border-t border-slate-100 pt-4 lg:block px-1">
+            <div className="mt-4 hidden border-t border-slate-100 pt-4 lg:block space-y-2 px-1">
+              <button
+                type="button"
+                disabled={!isOnline || downloadingTemplate}
+                onClick={handleDownloadTemplate}
+                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-teal-700 bg-teal-50 px-3 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-40"
+              >
+                <FileSpreadsheet className="h-4 w-4" />
+                <span>{downloadingTemplate ? 'جاري التوليد...' : 'توليد قالب إكسيل'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={!isOnline || importingExcel}
+                onClick={() => excelInputRef.current?.click()}
+                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-40"
+              >
+                <Upload className="h-4 w-4" />
+                <span>{importingExcel ? 'جاري الاستيراد...' : 'استيراد معلومات العملاء'}</span>
+              </button>
               <button
                 type="button"
                 disabled={filteredClients.length === 0}
                 onClick={() => exportClientsToCsv(filteredClients, 'akbaytara_all_clients')}
                 className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
               >
-                <FileSpreadsheet className="h-4 w-4" />
+                <Download className="h-4 w-4" />
                 <span>تصدير العملاء CSV</span>
               </button>
             </div>
@@ -720,7 +974,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     {r.fullName} ({r.governorate})
                                   </span>
                                   <span className="font-mono-tabular text-slate-500 shrink-0">
-                                    {r.clientCount || 0} عميل · {r.reportCount || 0} تقرير
+                                    {r.clientCount || 0} عميل · {r.reportCount || 0} رحلة
                                   </span>
                                 </li>
                               ))}
@@ -774,7 +1028,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     {r.fullName} ({r.governorate})
                                   </span>
                                   <span className="font-mono-tabular text-slate-500 shrink-0">
-                                    {r.clientCount || 0} عميل · {r.reportCount || 0} تقرير
+                                    {r.clientCount || 0} عميل · {r.reportCount || 0} رحلة
                                   </span>
                                 </li>
                               ))}
@@ -859,7 +1113,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* 3. All Clients Across All Reps & Supervisors */}
+        {/* 3. All Clients Across All Reps & Supervisors + Excel Template / Import */}
         {section === 'clients' && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -868,19 +1122,64 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   جميع عملاء المندوبين ({filteredClients.length})
                 </h1>
                 <p className="mt-1 text-xs text-slate-500">
-                  رؤية شاملة لجميع العملاء المسجلين لدى كل مندوب والمشرف المسؤول عنهم
+                  رؤية شاملة للعملاء مع رمز الحساب ورصيد الدين ($) واستيراد بيانات العملاء من Excel
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={filteredClients.length === 0}
-                onClick={() => exportClientsToCsv(filteredClients, 'akbaytara_all_clients')}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40 lg:hidden"
-              >
-                <FileSpreadsheet className="h-4 w-4" />
-                <span>تصدير CSV</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!isOnline || downloadingTemplate}
+                  onClick={handleDownloadTemplate}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-teal-700 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-40"
+                >
+                  <FileSpreadsheet className="h-4 w-4" />
+                  <span>{downloadingTemplate ? 'جاري التوليد...' : 'توليد قالب إكسيل'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!isOnline || importingExcel}
+                  onClick={() => excelInputRef.current?.click()}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-40"
+                >
+                  <Upload className="h-4 w-4" />
+                  <span>{importingExcel ? 'جاري الاستيراد...' : 'استيراد معلومات العملاء'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={filteredClients.length === 0}
+                  onClick={() => exportClientsToCsv(filteredClients, 'akbaytara_all_clients')}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40 lg:hidden"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>تصدير CSV</span>
+                </button>
+              </div>
             </div>
+
+            {importSummary && (
+              <div className="rounded-2xl border border-teal-200 bg-teal-50/70 p-4 text-xs text-teal-950">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-bold">
+                    ملخص الاستيراد: أُضيف {importSummary.createdCount} · حُدّث{' '}
+                    {importSummary.updatedCount} · متجاوز {importSummary.skippedCount}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setImportSummary(null)}
+                    className="font-semibold text-teal-800 hover:underline"
+                  >
+                    إخفاء
+                  </button>
+                </div>
+                {importSummary.warnings.length > 0 && (
+                  <ul className="mt-2 list-disc space-y-0.5 pr-4 text-[11px] text-amber-900">
+                    {importSummary.warnings.slice(0, 10).map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 md:grid-cols-2 xl:grid-cols-5">
               <div className="relative">
@@ -889,7 +1188,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   type="search"
                   value={clientSearch}
                   onChange={(e) => setClientSearch(e.target.value)}
-                  placeholder="بحث بالاسم، الهاتف، المنطقة..."
+                  placeholder="بحث بالاسم، رمز الحساب، الهاتف..."
                   className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-3 text-sm focus:border-teal-700 focus:bg-white focus:outline-none"
                 />
               </div>
@@ -944,6 +1243,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {opt.label}
                   </option>
                 ))}
+                <option value="other">أخرى</option>
               </select>
 
               <select
@@ -963,7 +1263,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {groupedClientsByRep.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                 <span>
-                  مصنّف حسب المندوبين ({groupedClientsByRep.length} مندوب · {filteredClients.length} عميل) — اضغط على اسم المندوب لفتح أو طي عملائه
+                  مصنّف حسب المندوبين ({groupedClientsByRep.length} مندوب · {filteredClients.length}{' '}
+                  عميل) — اضغط على اسم المندوب لفتح أو طي عملائه
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -1019,27 +1320,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               المندوب: {group.repName}
                             </p>
                             <p className="mt-0.5 text-xs text-slate-500">
-                              المشرف المسؤول: {group.supervisorName} · المحاسب المسؤول: {group.accountantName}
+                              المشرف المسؤول: {group.supervisorName} · المحاسب المسؤول:{' '}
+                              {group.accountantName}
                             </p>
                           </div>
                         </div>
 
-                        <span className="font-mono-tabular rounded-xl border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-bold text-teal-800 whitespace-nowrap shrink-0">
-                          {group.clients.length} عميل
-                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className="font-mono-tabular rounded-xl border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-bold text-amber-800"
+                            dir="ltr"
+                          >
+                            ${group.totalDebtUsd.toLocaleString('en-US')}
+                          </span>
+                          <span className="font-mono-tabular rounded-xl border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-bold text-teal-800 whitespace-nowrap">
+                            {group.clients.length} عميل
+                          </span>
+                        </div>
                       </button>
 
                       {isOpen && (
                         <div className="border-t border-slate-200">
                           <div className="overflow-x-auto">
-                            <table className="w-full min-w-[780px] text-right text-sm">
+                            <table className="w-full min-w-[880px] text-right text-sm">
                               <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                                 <tr>
+                                  <th className="px-4 py-3">رمز الحساب</th>
                                   <th className="px-4 py-3">اسم العميل والمندوب</th>
                                   <th className="px-4 py-3">النوع</th>
+                                  <th className="px-4 py-3">قيمة الدين ($)</th>
                                   <th className="px-4 py-3">الهاتف</th>
-                                  <th className="px-4 py-3">المحافظة والمنطقة</th>
-                                  <th className="px-4 py-3">المشرف المسؤول</th>
+                                  <th className="px-4 py-3">المحافظة والعنوان</th>
+                                  <th className="px-4 py-3">المشرف والمحاسب</th>
                                   <th className="px-4 py-3">GPS</th>
                                 </tr>
                               </thead>
@@ -1049,6 +1361,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     c.repName || userNameById.get(c.repId) || group.repName;
                                   return (
                                     <tr key={c.id} className="hover:bg-slate-50">
+                                      <td
+                                        className="px-4 py-3.5 font-mono-tabular text-xs font-semibold text-slate-700"
+                                        dir="ltr"
+                                      >
+                                        {c.accountCode || '—'}
+                                      </td>
                                       <td className="px-4 py-3.5">
                                         <div className="flex flex-wrap items-center gap-2">
                                           <span className="font-semibold text-slate-900">
@@ -1060,7 +1378,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         </div>
                                       </td>
                                       <td className="px-4 py-3.5 text-xs font-medium text-slate-700">
-                                        {CLIENT_TYPE_LABELS[c.clientType] || c.clientType}
+                                        {formatClientTypeLabel(
+                                          c.clientType as ClientType,
+                                          c.clientTypeCustom
+                                        )}
+                                      </td>
+                                      <td
+                                        className="px-4 py-3.5 font-mono-tabular text-xs font-bold text-amber-800"
+                                        dir="ltr"
+                                      >
+                                        ${Number(c.debtBalanceUsd ?? 0).toLocaleString('en-US')}
                                       </td>
                                       <td
                                         className="px-4 py-3.5 font-mono-tabular text-xs text-slate-700"
@@ -1069,11 +1396,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         {c.clientPhone || '—'}
                                       </td>
                                       <td className="px-4 py-3.5 text-xs text-slate-600">
-                                        {c.governorate}
+                                        {c.governorate || '—'}
                                         {c.area ? ` · ${c.area}` : ''}
                                       </td>
                                       <td className="px-4 py-3.5 text-xs text-slate-600">
-                                        {c.supervisorName || 'غير مربوط'}
+                                        <span>{c.supervisorName || 'غير مربوط'}</span>
+                                        {c.accountantName && (
+                                          <span className="mt-0.5 block text-[11px] text-slate-400">
+                                            المحاسب: {c.accountantName}
+                                          </span>
+                                        )}
                                       </td>
                                       <td className="px-4 py-3.5 text-xs">
                                         {c.hasGps ? (
@@ -1153,7 +1485,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span className="mx-1.5" aria-hidden="true">·</span>
                           <span className="font-mono-tabular">{acc.clientCount || 0} عميل</span>
                           <span className="mx-1.5" aria-hidden="true">·</span>
-                          <span className="font-mono-tabular">{acc.reportCount || 0} تقرير</span>
+                          <span className="font-mono-tabular">{acc.reportCount || 0} رحلة</span>
                         </>
                       )}
                     </p>
@@ -1198,22 +1530,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* 5. All Company Reports */}
+        {/* 5. All Company Journeys (3-Level Nested Collapsible: Supervisor -> Date -> Rep) */}
         {section === 'reports' && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h1 className="font-display text-2xl font-bold text-slate-900">
-                  كافة تقارير الزيارات الميدانية
+                  كل الرحلات ({filteredJourneys.length})
                 </h1>
                 <p className="mt-1 text-xs text-slate-500">
-                  عرض شامل لجميع التقارير المرسلة عبر كافة المشرفين والمندوبين
+                  مصنّفة هرمياً حسب مشرف المندوبين ثم التاريخ ثم المندوب مع ذكر المحاسب المشرف
                 </p>
               </div>
               <button
                 type="button"
-                disabled={reports.length === 0}
-                onClick={() => exportReportsToCsv(reports)}
+                disabled={filteredJourneys.length === 0}
+                onClick={() => exportJourneysToCsv(filteredJourneys)}
                 className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40 lg:hidden"
               >
                 <FileSpreadsheet className="h-4 w-4" />
@@ -1221,115 +1553,316 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             </div>
 
-            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
-              {reports.length === 0 ? (
-                <p className="p-8 text-center text-sm text-slate-500">
-                  لا توجد تقارير مرسلة بعد.
-                </p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[860px] text-right text-sm">
-                    <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                      <tr>
-                        <th className="px-4 py-3">العميل</th>
-                        <th className="px-4 py-3">المندوب</th>
-                        <th className="px-4 py-3">المشرف المسؤول</th>
-                        <th className="px-4 py-3">الحركة المالية</th>
-                        <th className="px-4 py-3">المرفقات</th>
-                        <th className="px-4 py-3 text-left">قيمة الفاتورة</th>
-                        <th className="px-4 py-3">الحالة</th>
-                        <th className="px-4 py-3">التاريخ</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {reports.map((r) => {
-                        const amount = r.invoiceAmount ?? r.orderValueSyp ?? 0;
-                        const currency = r.invoiceCurrency || 'SYP';
-                        const isPersonalStop = r.reportCategory === 'personal_stop';
-                        return (
-                          <tr
-                            key={r.id}
-                            onClick={() => setSelectedReport(r)}
-                            className="cursor-pointer transition-colors hover:bg-slate-50"
-                          >
-                            <td className="px-4 py-3.5">
-                              <p className="font-semibold text-slate-900">
-                                {isPersonalStop ? 'توقف لأسباب خاصة' : r.clientName}
-                              </p>
-                              <p className="text-xs text-slate-500">
-                                {isPersonalStop
-                                  ? r.governorate
-                                  : `${CLIENT_TYPE_LABELS[r.clientType] || r.clientType} · ${r.governorate}`}
-                              </p>
-                            </td>
-                            <td className="px-4 py-3.5 text-xs font-medium text-slate-800">
-                              {r.repName}
-                            </td>
-                            <td className="px-4 py-3.5 text-xs text-slate-600">
-                              <span>{r.supervisorName || 'غير مربوط'}</span>
-                              {r.accountantName && (
-                                <span className="mt-0.5 block text-[11px] text-slate-400">
-                                  المحاسب: {r.accountantName}
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-4 py-3.5 text-xs text-slate-700">
-                              {isPersonalStop ? (
-                                <span className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-800">
-                                  <PauseCircle className="h-3.5 w-3.5" />
-                                  <span>توقف لأسباب خاصة</span>
-                                </span>
-                              ) : r.visitOutcomeType === 'without_financial' ? (
-                                <span>
-                                  بدون حركة مالية
-                                  {r.noFinancialReasons && r.noFinancialReasons.length > 0
-                                    ? ` (${r.noFinancialReasons
-                                        .map((rs) => NO_FINANCIAL_REASON_LABELS[rs] || rs)
-                                        .join('، ')})`
-                                    : ''}
-                                </span>
-                              ) : r.financialTypes && r.financialTypes.length > 0 ? (
-                                r.financialTypes
-                                  .map((ft) => FINANCIAL_TYPE_LABELS[ft] || ft)
-                                  .join(' + ')
-                              ) : (
-                                '—'
-                              )}
-                            </td>
-                            <td className="px-4 py-3.5 text-xs text-slate-600">
-                              <div className="flex items-center gap-2">
-                                {r.hasVoiceNote && (
-                                  <span className="inline-flex items-center gap-0.5 text-teal-700 font-medium">
-                                    <Mic className="h-3.5 w-3.5" />
-                                    <span>صوت</span>
-                                  </span>
-                                )}
-                                {r.photoCount > 0 && <span>{r.photoCount} صور</span>}
-                                {!r.hasVoiceNote && r.photoCount === 0 && <span>—</span>}
-                              </div>
-                            </td>
-                            <td
-                              className="px-4 py-3.5 text-left font-mono-tabular text-xs font-semibold text-slate-900"
-                              dir="ltr"
-                            >
-                              {amount > 0
-                                ? `${amount.toLocaleString('en-US')} ${CURRENCY_SHORT_LABELS[currency]}`
-                                : '—'}
-                            </td>
-                            <td className="px-4 py-3.5 text-xs font-semibold text-slate-700">
-                              {REVIEW_STATUS_LABELS[r.reviewStatus]}
-                            </td>
-                            <td className="px-4 py-3.5 font-mono-tabular text-xs text-slate-500">
-                              {new Date(r.visitedAtIso).toLocaleDateString('ar-SY')}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+            <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 md:grid-cols-4">
+              <div className="relative md:col-span-2">
+                <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={journeySearch}
+                  onChange={(e) => setJourneySearch(e.target.value)}
+                  placeholder="بحث برقم الرحلة، المندوب، المشرف، المحاسب، أو العميل..."
+                  className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-3 text-sm focus:border-teal-700 focus:bg-white focus:outline-none"
+                />
+              </div>
+
+              <select
+                value={journeyStatusFilter}
+                onChange={(e) => setJourneyStatusFilter(e.target.value as 'all' | ReviewStatus)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل الحالات</option>
+                <option value="pending">بانتظار المراجعة</option>
+                <option value="approved">معتمد</option>
+              </select>
+
+              <select
+                value={journeyGovFilter}
+                onChange={(e) => setJourneyGovFilter(e.target.value)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-teal-700 focus:outline-none"
+              >
+                <option value="all">كل المحافظات</option>
+                {SYRIAN_GOVERNORATES.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
             </div>
+
+            {groupedJourneysHierarchy.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <span>
+                  {groupedJourneysHierarchy.length} مشرف / مجموعة · {filteredJourneys.length} رحلة
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAllJourneyHierarchyExpanded(true)}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    فتح الكل
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllJourneyHierarchyExpanded(false)}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    طي الكل
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {groupedJourneysHierarchy.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                لا توجد رحلات مرسلة مطابقة للبحث.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {groupedJourneysHierarchy.map((supGroup, supIdx) => {
+                  const autoExpand = Boolean(journeySearch.trim());
+                  const isSupOpen =
+                    autoExpand ||
+                    (expandedSupKeys[supGroup.supKey] !== undefined
+                      ? expandedSupKeys[supGroup.supKey]
+                      : supIdx === 0);
+
+                  return (
+                    <div
+                      key={supGroup.supKey}
+                      className="overflow-hidden rounded-2xl border border-slate-200 bg-white"
+                    >
+                      {/* Level 1: Supervisor */}
+                      <button
+                        type="button"
+                        aria-expanded={isSupOpen}
+                        onClick={() =>
+                          setExpandedSupKeys((prev) => ({
+                            ...prev,
+                            [supGroup.supKey]: !isSupOpen,
+                          }))
+                        }
+                        className="flex min-h-[56px] w-full items-center justify-between gap-4 bg-slate-50 px-5 py-3.5 text-right transition-colors hover:bg-slate-100"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-teal-700 text-white shrink-0">
+                            {isSupOpen ? (
+                              <ChevronDown className="h-4 w-4" />
+                            ) : (
+                              <ChevronLeft className="h-4 w-4" />
+                            )}
+                          </span>
+                          <div>
+                            <p className="text-sm font-bold text-slate-900">
+                              مشرف المندوبين: {supGroup.supName}
+                            </p>
+                            <p className="text-xs text-slate-500">
+                              {supGroup.dates.length} أيام مسجلة
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {supGroup.pendingCount > 0 && (
+                            <span className="rounded-xl bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800">
+                              {supGroup.pendingCount} بانتظار المراجعة
+                            </span>
+                          )}
+                          <span className="font-mono-tabular rounded-xl border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-bold text-teal-800">
+                            {supGroup.totalJourneys} رحلة
+                          </span>
+                        </div>
+                      </button>
+
+                      {/* Level 2: Date inside Supervisor */}
+                      {isSupOpen && (
+                        <div className="divide-y divide-slate-200 border-t border-slate-200">
+                          {supGroup.dates.map((dateGroup, dateIdx) => {
+                            const dateCompound = `${supGroup.supKey}__${dateGroup.dateKey}`;
+                            const isDateOpen =
+                              autoExpand ||
+                              (expandedSupDateKeys[dateCompound] !== undefined
+                                ? expandedSupDateKeys[dateCompound]
+                                : supIdx === 0 && dateIdx === 0);
+
+                            return (
+                              <div key={dateCompound} className="bg-white">
+                                <button
+                                  type="button"
+                                  aria-expanded={isDateOpen}
+                                  onClick={() =>
+                                    setExpandedSupDateKeys((prev) => ({
+                                      ...prev,
+                                      [dateCompound]: !isDateOpen,
+                                    }))
+                                  }
+                                  className="flex min-h-[48px] w-full items-center justify-between gap-3 bg-slate-50/50 px-6 py-2.5 text-right transition-colors hover:bg-slate-50"
+                                >
+                                  <div className="flex items-center gap-2">
+                                    <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-teal-50 text-teal-700 shrink-0">
+                                      {isDateOpen ? (
+                                        <ChevronDown className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <ChevronLeft className="h-3.5 w-3.5" />
+                                      )}
+                                    </span>
+                                    <span className="text-xs font-bold text-slate-800">
+                                      {formatArabicDateLabel(dateGroup.dateKey)}
+                                    </span>
+                                    <span
+                                      className="font-mono-tabular text-[11px] text-slate-400"
+                                      dir="ltr"
+                                    >
+                                      ({dateGroup.dateKey})
+                                    </span>
+                                  </div>
+                                  <span className="font-mono-tabular rounded-lg bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
+                                    {dateGroup.totalJourneys} رحلة
+                                  </span>
+                                </button>
+
+                                {/* Level 3: Rep + Supervising Accountant inside Date */}
+                                {isDateOpen && (
+                                  <div className="divide-y divide-slate-100 border-t border-slate-100 pr-4">
+                                    {dateGroup.reps.map((repGroup) => {
+                                      const repCompound = `${dateCompound}__${repGroup.repId}`;
+                                      const isRepOpen =
+                                        autoExpand ||
+                                        (expandedSupDateRepKeys[repCompound] !== undefined
+                                          ? expandedSupDateRepKeys[repCompound]
+                                          : supIdx === 0 && dateIdx === 0);
+
+                                      return (
+                                        <div key={repCompound}>
+                                          <button
+                                            type="button"
+                                            aria-expanded={isRepOpen}
+                                            onClick={() =>
+                                              setExpandedSupDateRepKeys((prev) => ({
+                                                ...prev,
+                                                [repCompound]: !isRepOpen,
+                                              }))
+                                            }
+                                            className="flex min-h-[44px] w-full flex-wrap items-center justify-between gap-3 px-6 py-2.5 text-right transition-colors hover:bg-slate-50"
+                                          >
+                                            <div className="flex flex-wrap items-center gap-2">
+                                              <span className="flex h-6 w-6 items-center justify-center rounded-md bg-slate-100 text-slate-600 shrink-0">
+                                                {isRepOpen ? (
+                                                  <ChevronDown className="h-3.5 w-3.5" />
+                                                ) : (
+                                                  <ChevronLeft className="h-3.5 w-3.5" />
+                                                )}
+                                              </span>
+                                              <span className="text-xs font-bold text-slate-900">
+                                                المندوب: {repGroup.repName}
+                                              </span>
+                                              <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                                                المحاسب المشرف: {repGroup.accountantName}
+                                              </span>
+                                            </div>
+                                            <span className="font-mono-tabular text-xs font-semibold text-teal-800">
+                                              {repGroup.journeys.length} رحلة
+                                            </span>
+                                          </button>
+
+                                          {isRepOpen && (
+                                            <div className="divide-y divide-slate-100 border-t border-slate-100 bg-slate-50/40 pr-6">
+                                              {repGroup.journeys.map((j) => {
+                                                const hasAnyGps =
+                                                  Boolean(j.startPoint?.hasGps) ||
+                                                  j.events.some((ev) => ev.hasGps);
+                                                return (
+                                                  <div
+                                                    key={j.id}
+                                                    className="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
+                                                  >
+                                                    <div className="min-w-0 flex-1 space-y-1">
+                                                      <div className="flex flex-wrap items-center gap-2">
+                                                        <span
+                                                          className="rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-0.5 font-mono-tabular text-xs font-bold text-teal-900"
+                                                          dir="ltr"
+                                                        >
+                                                          {j.tripCode}
+                                                        </span>
+                                                        <span
+                                                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                                            j.reviewStatus === 'approved'
+                                                              ? 'bg-emerald-50 text-emerald-700'
+                                                              : 'bg-amber-50 text-amber-700'
+                                                          }`}
+                                                        >
+                                                          {j.reviewStatus === 'approved' ? (
+                                                            <CheckCircle2 className="h-3 w-3" />
+                                                          ) : (
+                                                            <Clock className="h-3 w-3" />
+                                                          )}
+                                                          <span>{REVIEW_STATUS_LABELS[j.reviewStatus]}</span>
+                                                        </span>
+                                                        <span className="font-mono-tabular text-xs text-slate-500">
+                                                          {new Date(
+                                                            j.startedAtIso || j.createdAt
+                                                          ).toLocaleTimeString('ar-SY', {
+                                                            hour: '2-digit',
+                                                            minute: '2-digit',
+                                                          })}
+                                                        </span>
+                                                      </div>
+
+                                                      <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-600 tabular-nums">
+                                                        <span className="inline-flex items-center gap-1">
+                                                          <Navigation className="h-3 w-3 text-teal-700" />
+                                                          <span>{hasAnyGps ? 'GPS' : 'بدون GPS'}</span>
+                                                        </span>
+                                                        {j.audioCount > 0 && (
+                                                          <span className="inline-flex items-center gap-0.5 font-medium text-teal-700">
+                                                            <Mic className="h-3 w-3" />
+                                                            <span>{j.audioCount} صوت</span>
+                                                          </span>
+                                                        )}
+                                                        {j.photoCount > 0 && (
+                                                          <span className="inline-flex items-center gap-0.5">
+                                                            <ImageIcon className="h-3 w-3" />
+                                                            <span>{j.photoCount} صور</span>
+                                                          </span>
+                                                        )}
+                                                        {j.videoCount > 0 && (
+                                                          <span className="inline-flex items-center gap-0.5">
+                                                            <Video className="h-3 w-3" />
+                                                            <span>{j.videoCount} فيديو</span>
+                                                          </span>
+                                                        )}
+                                                        <span>· {j.events.length} حركة</span>
+                                                      </div>
+                                                    </div>
+
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => setSelectedJourney(j)}
+                                                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 whitespace-nowrap shrink-0"
+                                                    >
+                                                      <Eye className="h-3.5 w-3.5" />
+                                                      <span>إظهار التفاصيل</span>
+                                                    </button>
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -1546,12 +2079,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         )}
       </main>
 
-      <ReportDetailDrawer
-        report={selectedReport}
+      <JourneyDetailDrawer
+        journey={selectedJourney}
         userRole={user.role}
-        onClose={() => setSelectedReport(null)}
+        onClose={() => setSelectedJourney(null)}
         onUpdated={() => {
-          setSelectedReport(null);
+          setSelectedJourney(null);
           loadAll();
         }}
       />

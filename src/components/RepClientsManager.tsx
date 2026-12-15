@@ -1,23 +1,21 @@
 import React, { useMemo, useState } from 'react';
 import {
-  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
   Clock,
-  Loader2,
-  MapPin,
+  DollarSign,
   Plus,
   Search,
   UserPlus,
   Users,
+  Loader2,
 } from 'lucide-react';
-import {
-  generateClientRecordId,
-  saveOutboxClient,
-} from '../lib/offlineDb';
+import { generateClientRecordId, saveOutboxClient } from '../lib/offlineDb';
 import { syncSingleOutboxClient } from '../lib/syncService';
 import {
   ACTIVE_CLIENT_TYPE_OPTIONS,
-  CLIENT_TYPE_LABELS,
   SYRIAN_GOVERNORATES,
+  formatClientTypeLabel,
   type ActiveClientType,
   type ClientRecord,
   type LocalOutboxClient,
@@ -29,7 +27,6 @@ interface RepClientsManagerProps {
   isOnline: boolean;
   clients: (ClientRecord & { isPendingSync?: boolean })[];
   onClientsChanged: () => Promise<void>;
-  onStartVisitForClient: (client: ClientRecord) => void;
 }
 
 export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
@@ -37,16 +34,18 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
   isOnline,
   clients,
   onClientsChanged,
-  onStartVisitForClient,
 }) => {
   const [showAddForm, setShowAddForm] = useState(false);
+  const [listExpanded, setListExpanded] = useState(true);
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | ActiveClientType>('all');
 
+  const [accountCode, setAccountCode] = useState('');
   const [clientName, setClientName] = useState('');
   const [clientType, setClientType] = useState<ActiveClientType>('doctor');
+  const [clientTypeCustom, setClientTypeCustom] = useState('');
   const [clientPhone, setClientPhone] = useState('');
-  const [governorate, setGovernorate] = useState(user.governorate || SYRIAN_GOVERNORATES[0]);
+  const [governorate, setGovernorate] = useState('');
   const [area, setArea] = useState('');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -57,12 +56,17 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
     return clients.filter((c) => {
       if (typeFilter !== 'all' && c.clientType !== typeFilter) return false;
       if (q) {
-        const hay = `${c.clientName} ${c.clientPhone} ${c.governorate} ${c.area}`.toLowerCase();
+        const hay = `${c.accountCode || ''} ${c.clientName} ${c.clientPhone} ${c.governorate} ${c.area}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
   }, [clients, search, typeFilter]);
+
+  const totalDebtUsd = useMemo(
+    () => filteredClients.reduce((sum, c) => sum + (Number(c.debtBalanceUsd) || 0), 0),
+    [filteredClients]
+  );
 
   const handleAddClient = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -73,21 +77,30 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
       setFormError('يرجى إدخال اسم العميل (حرفان على الأقل).');
       return;
     }
+    if (clientType === 'other' && clientTypeCustom.trim().length < 2) {
+      setFormError('يرجى كتابة نوع العميل عند اختيار "أخرى".');
+      return;
+    }
 
     setSaving(true);
     try {
       const now = new Date().toISOString();
       const newClient: LocalOutboxClient = {
         id: generateClientRecordId(user.uid),
+        accountCode: accountCode.trim().slice(0, 60),
         repId: user.uid,
         repName: user.fullName,
         supervisorId: user.supervisorId || null,
         supervisorName: user.supervisorName || '',
+        accountantId: user.accountantId || null,
+        accountantName: user.accountantName || '',
         clientName: clientName.trim().slice(0, 120),
         clientType,
+        ...(clientType === 'other' ? { clientTypeCustom: clientTypeCustom.trim().slice(0, 60) } : {}),
         clientPhone: clientPhone.trim().slice(0, 30),
-        governorate,
-        area: area.trim().slice(0, 100),
+        governorate: governorate.trim().slice(0, 40),
+        area: area.trim().slice(0, 140),
+        debtBalanceUsd: 0,
         hasGps: false,
         gpsLat: 0,
         gpsLng: 0,
@@ -106,15 +119,19 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
 
       await onClientsChanged();
 
+      setAccountCode('');
       setClientName('');
+      setClientTypeCustom('');
       setClientPhone('');
+      setGovernorate('');
       setArea('');
       setShowAddForm(false);
+      setListExpanded(true);
 
       setSuccessMsg(
         syncedNow
-          ? `تم حفظ العميل "${newClient.clientName}" ومزامنته بنجاح. ستظهر بياناته تلقائياً في نموذج الزيارة.`
-          : `تم حفظ العميل "${newClient.clientName}" محلياً دون إنترنت، وسيُرسل للخادم تلقائياً عند توفر الشبكة.`
+          ? `تم حفظ العميل "${newClient.clientName}" ومزامنته بنجاح.`
+          : `تم حفظ العميل "${newClient.clientName}" محلياً دون إنترنت، وسيُرسل عند توفر الشبكة.`
       );
     } catch {
       setFormError('تعذر حفظ بيانات العميل محلياً.');
@@ -124,12 +141,12 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
         <div>
-          <h2 className="font-display text-xl font-bold text-slate-900">دليل عملائي</h2>
+          <h2 className="font-display text-xl font-bold text-slate-900">عملائي</h2>
           <p className="mt-1 text-xs text-slate-500">
-            أضف البيانات الأساسية الثابتة لعملائك مرة واحدة (تعمل دون إنترنت وتظهر في قائمة النموذج مباشرة)
+            قائمة العملاء المسجلين وديونهم وتفاصيل حساباتهم (تعمل دون إنترنت وتظهر عند اختيار الحركة الفعالة)
           </p>
         </div>
         <button
@@ -165,13 +182,28 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
         >
           <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <h3 className="font-display text-base font-bold text-slate-900">
-              تسجيل البيانات الأساسية لعميل جديد
+              تسجيل عميل جديد
             </h3>
-            <span className="text-xs text-slate-500">تصبح ثابتة بعد الحفظ</span>
+            <span className="text-xs text-slate-500">يظهر تلقائياً في نموذج الحركة الفعالة</span>
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="sm:col-span-2">
+            <div>
+              <label className="block text-sm font-medium text-slate-800">
+                رمز حساب العميل
+              </label>
+              <input
+                type="text"
+                maxLength={60}
+                value={accountCode}
+                onChange={(e) => setAccountCode(e.target.value)}
+                placeholder="مثال: 102045"
+                dir="ltr"
+                className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-right font-mono-tabular text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
+              />
+            </div>
+
+            <div>
               <label className="block text-sm font-medium text-slate-800">
                 اسم العميل <span className="text-red-600">*</span>
               </label>
@@ -181,7 +213,7 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
                 maxLength={120}
                 value={clientName}
                 onChange={(e) => setClientName(e.target.value)}
-                placeholder="مثال: د. سامر الحسن / صيدلية الشفاء / مزرعة النور"
+                placeholder="مثال: د. سامر الحسن / صيدلية الشفاء"
                 className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
               />
             </div>
@@ -190,7 +222,7 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
               <label className="block text-sm font-medium text-slate-800">
                 نوع العميل <span className="text-red-600">*</span>
               </label>
-              <div className="mt-2 grid grid-cols-3 gap-2">
+              <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
                 {ACTIVE_CLIENT_TYPE_OPTIONS.map((opt) => (
                   <button
                     key={opt.value}
@@ -206,10 +238,23 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
                   </button>
                 ))}
               </div>
+              {clientType === 'other' && (
+                <input
+                  type="text"
+                  required
+                  maxLength={60}
+                  value={clientTypeCustom}
+                  onChange={(e) => setClientTypeCustom(e.target.value)}
+                  placeholder="أدخل نوع العميل كتابةً..."
+                  className="mt-2.5 min-h-[44px] w-full rounded-xl border border-teal-300 bg-teal-50/30 px-3.5 py-2 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
+                />
+              )}
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-slate-800">هاتف العميل</label>
+              <label className="block text-sm font-medium text-slate-800">
+                هاتف العميل (اختياري)
+              </label>
               <input
                 type="tel"
                 maxLength={30}
@@ -222,12 +267,15 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-slate-800">المحافظة</label>
+              <label className="block text-sm font-medium text-slate-800">
+                المحافظة (اختياري)
+              </label>
               <select
                 value={governorate}
                 onChange={(e) => setGovernorate(e.target.value)}
                 className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
               >
+                <option value="">-- غير محدد --</option>
                 {SYRIAN_GOVERNORATES.map((gov) => (
                   <option key={gov} value={gov}>
                     {gov}
@@ -238,14 +286,14 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
 
             <div className="sm:col-span-2">
               <label className="block text-sm font-medium text-slate-800">
-                المدينة / القرية / الحي
+                العنوان (اختياري)
               </label>
               <input
                 type="text"
-                maxLength={100}
+                maxLength={140}
                 value={area}
                 onChange={(e) => setArea(e.target.value)}
-                placeholder="مثال: دوما / منطقة المزارع"
+                placeholder="المدينة / القرية / الحي أو العنوان التفصيلي"
                 className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-700 focus:outline-none"
               />
             </div>
@@ -264,7 +312,7 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
               className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-teal-700 px-6 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-60"
             >
               {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-              <span>{saving ? 'جاري الحفظ...' : 'حفظ العميل في قائمتي'}</span>
+              <span>{saving ? 'جاري الحفظ...' : 'حفظ العميل'}</span>
             </button>
             <button
               type="button"
@@ -277,7 +325,7 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
         </form>
       )}
 
-      {/* Search and Type Filter */}
+      {/* Search & Filter */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5">
         <div className="relative min-w-[220px] flex-1">
           <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -285,12 +333,12 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="بحث باسم العميل، الهاتف، أو المنطقة..."
+            placeholder="بحث برمز الحساب، اسم العميل، الهاتف، أو العنوان..."
             className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-3 text-sm text-slate-900 focus:border-teal-700 focus:bg-white focus:outline-none"
           />
         </div>
 
-        <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1">
           <button
             type="button"
             onClick={() => setTypeFilter('all')}
@@ -317,95 +365,105 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
         </div>
       </div>
 
-      {/* Clients List */}
+      {/* Collapsible Clients List with Debt Column */}
       <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
-        {filteredClients.length === 0 ? (
-          <div className="p-10 text-center">
-            <Users className="mx-auto h-10 w-10 text-slate-300" />
-            <p className="mt-3 text-sm font-semibold text-slate-700">
-              {clients.length === 0
-                ? 'لم تقم بإضافة عملاء في قائمتك بعد'
-                : 'لا توجد نتائج مطابقة للبحث'}
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              {clients.length === 0
-                ? 'أضف عملاءك الآن لتختارهم مباشرة من القائمة المنسدلة عند كل زيارة.'
-                : 'جرّب البحث باسم آخر أو تغيير الفلتر.'}
-            </p>
-            {clients.length === 0 && (
-              <button
-                type="button"
-                onClick={() => setShowAddForm(true)}
-                className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-teal-700 px-5 py-2.5 text-xs font-semibold text-white hover:bg-teal-800"
-              >
-                <UserPlus className="h-4 w-4" />
-                <span>إضافة عميل جديد</span>
-              </button>
-            )}
+        <button
+          type="button"
+          aria-expanded={listExpanded}
+          onClick={() => setListExpanded((v) => !v)}
+          className="flex min-h-[56px] w-full items-center justify-between gap-4 bg-slate-50/70 px-5 py-3.5 text-right transition-colors hover:bg-slate-100/70"
+        >
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-teal-50 text-teal-700">
+              {listExpanded ? (
+                <ChevronDown className="h-4 w-4" />
+              ) : (
+                <ChevronLeft className="h-4 w-4" />
+              )}
+            </span>
+            <div>
+              <p className="text-sm font-bold text-slate-900">
+                لائحة العملاء وقيمة ديونهم ({filteredClients.length})
+              </p>
+              <p className="text-[11px] text-slate-500">اضغط لفتح أو طي لائحة العملاء</p>
+            </div>
           </div>
-        ) : (
-          <div className="divide-y divide-slate-100">
-            {filteredClients.map((client) => (
-              <div
-                key={client.id}
-                className="flex flex-wrap items-center justify-between gap-4 p-4 sm:px-5"
-              >
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-sm font-bold text-slate-900">{client.clientName}</h3>
-                    {client.isPendingSync ? (
-                      <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-700">
-                        <Clock className="h-3.5 w-3.5" />
-                        <span>بانتظار المزامنة</span>
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-xs font-medium text-teal-700">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        <span>محفوظ</span>
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-1 text-xs text-slate-500">
-                    <span className="font-semibold text-slate-700">
-                      {CLIENT_TYPE_LABELS[client.clientType]}
-                    </span>
-                    <span className="mx-1.5" aria-hidden="true">·</span>
-                    <span>{client.governorate}</span>
-                    {client.area && (
-                      <>
-                        <span className="mx-1.5" aria-hidden="true">·</span>
-                        <span>{client.area}</span>
-                      </>
-                    )}
-                    {client.clientPhone && (
-                      <>
-                        <span className="mx-1.5" aria-hidden="true">·</span>
-                        <span className="font-mono-tabular" dir="ltr">
-                          {client.clientPhone}
-                        </span>
-                      </>
-                    )}
-                    {client.hasGps && (
-                      <>
-                        <span className="mx-1.5" aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-0.5 text-teal-700">
-                          <MapPin className="h-3 w-3" />
-                          <span>GPS</span>
-                        </span>
-                      </>
-                    )}
-                  </p>
-                </div>
 
-                <button
-                  type="button"
-                  onClick={() => onStartVisitForClient(client)}
-                  className="min-h-[40px] rounded-xl border border-teal-700 bg-white px-4 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-50 whitespace-nowrap shrink-0"
-                >
-                  تسجيل زيارة لهذا العميل
-                </button>
+          <div className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">
+            <DollarSign className="h-3.5 w-3.5" />
+            <span className="font-mono-tabular" dir="ltr">
+              ${totalDebtUsd.toLocaleString('en-US')}
+            </span>
+          </div>
+        </button>
+
+        {listExpanded && (
+          <div className="border-t border-slate-200">
+            {filteredClients.length === 0 ? (
+              <div className="p-10 text-center">
+                <Users className="mx-auto h-10 w-10 text-slate-300" />
+                <p className="mt-3 text-sm font-semibold text-slate-700">
+                  {clients.length === 0
+                    ? 'لم تقم بإضافة عملاء في قائمتك بعد'
+                    : 'لا توجد نتائج مطابقة للبحث'}
+                </p>
               </div>
-            ))}
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[700px] text-right text-sm">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                    <tr>
+                      <th className="px-4 py-3">رمز الحساب</th>
+                      <th className="px-4 py-3">اسم العميل</th>
+                      <th className="px-4 py-3">نوع العميل</th>
+                      <th className="px-4 py-3">الهاتف والعنوان</th>
+                      <th className="px-4 py-3 text-left">قيمة ديون العملاء ($)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredClients.map((client) => (
+                      <tr key={client.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-3.5 font-mono-tabular text-xs font-semibold text-slate-600">
+                          {client.accountCode || '—'}
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-slate-900">{client.clientName}</span>
+                            {client.isPendingSync && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
+                                <Clock className="h-3 w-3" />
+                                <span>بانتظار المزامنة</span>
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3.5 text-xs font-medium text-slate-700">
+                          {formatClientTypeLabel(client.clientType, client.clientTypeCustom)}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs text-slate-600">
+                          {client.clientPhone && (
+                            <span className="font-mono-tabular block" dir="ltr">
+                              {client.clientPhone}
+                            </span>
+                          )}
+                          <span>
+                            {client.governorate || ''}
+                            {client.governorate && client.area ? ' · ' : ''}
+                            {client.area || (!client.clientPhone ? '—' : '')}
+                          </span>
+                        </td>
+                        <td
+                          className="px-4 py-3.5 text-left font-mono-tabular text-sm font-bold text-emerald-800"
+                          dir="ltr"
+                        >
+                          ${(Number(client.debtBalanceUsd) || 0).toLocaleString('en-US')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </div>

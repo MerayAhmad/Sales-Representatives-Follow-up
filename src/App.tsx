@@ -3,17 +3,17 @@ import { CheckCircle2, LogOut, WifiOff } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthGate } from './components/AuthGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { JourneyDetailDrawer } from './components/JourneyDetailDrawer';
 import { NotificationsPanel } from './components/NotificationsPanel';
 import { PendingApprovalScreen } from './components/PendingApprovalScreen';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { RepFieldWorkspace } from './components/RepFieldWorkspace';
-import { ReportDetailDrawer } from './components/ReportDetailDrawer';
 import { SupervisorDashboard } from './components/SupervisorDashboard';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   ApiError,
   fetchCurrentUser,
-  fetchReportById,
+  fetchJourneyById,
   getAuthToken,
   logoutSession,
   setUnauthorizedHandler,
@@ -23,7 +23,7 @@ import {
   clearCachedUserProfile,
   getCachedUserProfile,
 } from './lib/offlineDb';
-import { ROLE_LABELS, type UserProfile, type VisitReport } from './types/field';
+import { ROLE_LABELS, type JourneyReport, type UserProfile } from './types/field';
 
 function AppShell() {
   const isOnline = useOnlineStatus();
@@ -32,8 +32,7 @@ function AppShell() {
   const [approvalBanner, setApprovalBanner] = useState<string | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [adminViewMode, setAdminViewMode] = useState<'admin' | 'supervisor' | 'rep'>('admin');
-  const [supViewMode, setSupViewMode] = useState<'supervisor' | 'rep'>('supervisor');
-  const [notificationReport, setNotificationReport] = useState<VisitReport | null>(null);
+  const [notificationJourney, setNotificationJourney] = useState<JourneyReport | null>(null);
   const [notificationError, setNotificationError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -59,13 +58,11 @@ function AppShell() {
           if (active) {
             setProfile(fresh);
             if (fresh.role === 'admin') setAdminViewMode('admin');
-            if (fresh.role === 'supervisor') setSupViewMode('supervisor');
             await cacheUserProfile(fresh);
           }
           if (active) setReady(true);
           return;
         } catch (err) {
-          // If 401/403 (never logged in, signed out, or expired), clear cached profile and show AuthGate cleanly
           if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
             await clearCachedUserProfile();
             if (active) setReady(true);
@@ -74,12 +71,10 @@ function AppShell() {
         }
       }
 
-      // Offline startup or transient server error: restore cached profile for offline field entry
       const cached = await getCachedUserProfile();
       if (cached && active) {
         setProfile(cached);
         if (cached.role === 'admin') setAdminViewMode('admin');
-        if (cached.role === 'supervisor') setSupViewMode('supervisor');
       }
       if (active) setReady(true);
     })();
@@ -121,17 +116,17 @@ function AppShell() {
     await clearCachedUserProfile();
     setProfile(null);
     setApprovalBanner(null);
-    setNotificationReport(null);
+    setNotificationJourney(null);
   };
 
-  const handleOpenReportFromNotification = async (reportId: string) => {
+  const handleOpenJourneyFromNotification = async (journeyId: string) => {
     setNotificationError(null);
     try {
-      const report = await fetchReportById(reportId);
-      setNotificationReport(report);
+      const journey = await fetchJourneyById(journeyId);
+      setNotificationJourney(journey);
     } catch (err) {
       setNotificationError(
-        err instanceof Error ? err.message : 'تعذر فتح تفاصيل الاستمارة المطلوبة.'
+        err instanceof Error ? err.message : 'تعذر فتح تفاصيل الرحلة المطلوبة.'
       );
     }
   };
@@ -156,7 +151,6 @@ function AppShell() {
           setSessionNotice(null);
           setProfile(user);
           if (user.role === 'admin') setAdminViewMode('admin');
-          if (user.role === 'supervisor') setSupViewMode('supervisor');
         }}
       />
     );
@@ -215,7 +209,7 @@ function AppShell() {
                     : prev
                 )
               }
-              onOpenReport={handleOpenReportFromNotification}
+              onOpenReport={handleOpenJourneyFromNotification}
             />
             <PWAInstallButton compact />
             <button
@@ -235,7 +229,7 @@ function AppShell() {
         <div className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900">
           <span className="inline-flex items-center gap-1.5">
             <WifiOff className="h-3.5 w-3.5 shrink-0" />
-            <span>وضع العمل دون إنترنت — تُحفظ بيانات العملاء والتقارير محلياً وتُزامن تلقائياً عند توفر الشبكة</span>
+            <span>وضع العمل دون إنترنت — تُحفظ بيانات العملاء والرحلات محلياً وتُزامن تلقائياً عند توفر الشبكة</span>
           </span>
         </div>
       )}
@@ -273,7 +267,7 @@ function AppShell() {
         </div>
       )}
 
-      {/* Role Context & Switch Bar */}
+      {/* Role Context & Switch Bar (Removed field visit tab from Supervisor) */}
       <div className="border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
           {profile.role === 'admin' ? (
@@ -312,34 +306,13 @@ function AppShell() {
                 نموذج المندوب
               </button>
             </div>
-          ) : profile.role === 'supervisor' ? (
-            <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
-              <button
-                type="button"
-                onClick={() => setSupViewMode('supervisor')}
-                className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  supViewMode === 'supervisor'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                لوحة مشرف المندوبين
-              </button>
-              <button
-                type="button"
-                onClick={() => setSupViewMode('rep')}
-                className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  supViewMode === 'rep'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                تسجيل زيارة ميدانية
-              </button>
-            </div>
           ) : (
             <span className="text-xs font-semibold text-teal-800">
-              {profile.role === 'accountant' ? 'لوحة المحاسب' : ROLE_LABELS[profile.role]}
+              {profile.role === 'accountant'
+                ? 'لوحة المحاسب'
+                : profile.role === 'supervisor'
+                ? 'لوحة مشرف المندوبين'
+                : ROLE_LABELS[profile.role]}
             </span>
           )}
 
@@ -366,24 +339,18 @@ function AppShell() {
         ) : (
           <RepFieldWorkspace user={profile} isOnline={isOnline} />
         )
-      ) : profile.role === 'supervisor' ? (
-        supViewMode === 'supervisor' ? (
-          <SupervisorDashboard user={profile} isOnline={isOnline} refreshTick={refreshTick} />
-        ) : (
-          <RepFieldWorkspace user={profile} isOnline={isOnline} />
-        )
-      ) : profile.role === 'accountant' ? (
+      ) : profile.role === 'supervisor' || profile.role === 'accountant' ? (
         <SupervisorDashboard user={profile} isOnline={isOnline} refreshTick={refreshTick} />
       ) : (
         <RepFieldWorkspace user={profile} isOnline={isOnline} />
       )}
 
-      <ReportDetailDrawer
-        report={notificationReport}
+      <JourneyDetailDrawer
+        journey={notificationJourney}
         userRole={profile.role}
-        onClose={() => setNotificationReport(null)}
+        onClose={() => setNotificationJourney(null)}
         onUpdated={() => {
-          setNotificationReport(null);
+          setNotificationJourney(null);
           setRefreshTick((t) => t + 1);
         }}
       />
