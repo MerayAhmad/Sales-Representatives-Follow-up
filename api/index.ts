@@ -1355,6 +1355,45 @@ app.patch(
       }
     }
 
+    // Auto-link any previously imported unlinked clients whose Excel repName matches this rep
+    if (nextRole === 'rep' && nextStatus === 'active') {
+      const unlinkedSnap = await db.collection('clients').where('repId', '==', '').get();
+      if (!unlinkedSnap.empty) {
+        const updatedRepDoc: UserDoc = {
+          ...target,
+          fullName: nextFullName,
+          role: nextRole,
+          status: nextStatus,
+          supervisorId: nextSupervisorId,
+          accountantId: nextAccountantId,
+        };
+        let linkBatch = db.batch();
+        let linkOps = 0;
+        for (const cDoc of unlinkedSnap.docs) {
+          const cData = cDoc.data() as Record<string, unknown>;
+          const rawRepName = String(cData.repName || '');
+          if (rawRepName && smartMatchStaffUser(rawRepName, [updatedRepDoc])) {
+            linkBatch.update(cDoc.ref, {
+              repId: target.id,
+              repName: nextFullName,
+              supervisorId: cData.supervisorId || nextSupervisorId,
+              accountantId: cData.accountantId || nextAccountantId,
+              updatedAt: now,
+            });
+            linkOps += 1;
+            if (linkOps >= 400) {
+              await linkBatch.commit();
+              linkBatch = db.batch();
+              linkOps = 0;
+            }
+          }
+        }
+        if (linkOps > 0) {
+          await linkBatch.commit();
+        }
+      }
+    }
+
     if (nextSupervisorId && !assignedSupName) {
       const supSnap = await db.collection('users').doc(nextSupervisorId).get();
       assignedSupName = supSnap.exists ? String(supSnap.data()?.fullName || '') : '';
@@ -2258,14 +2297,92 @@ app.delete(
 );
 
 // --- Admin Excel Template & Client Import ---
+function toAsciiDigits(raw: string): string {
+  return raw
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
 function normalizeArabicLookup(raw: unknown): string {
-  return String(raw || '')
+  return toAsciiDigits(String(raw || ''))
     .trim()
     .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
     .replace(/[أإآ]/g, 'ا')
     .replace(/ة/g, 'ه')
     .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
     .replace(/\s+/g, ' ');
+}
+
+const GOV_SUFFIX_WORDS = new Set([
+  'دمشق',
+  'ريف دمشق',
+  'حلب',
+  'حمص',
+  'حماه',
+  'اللاذقيه',
+  'طرطوس',
+  'ادلب',
+  'درعا',
+  'السويداء',
+  'دير الزور',
+  'الحسكه',
+  'الرقه',
+  'القنيطره',
+]);
+
+function stripErpStaffDecorations(rawText: string): string {
+  let s = normalizeArabicLookup(rawText);
+  // Remove leading numeric ERP code e.g. "139-" or "13502-" or "1458 -"
+  s = s.replace(/^\d+\s*[-_/.:\s]*/g, '');
+  // Remove common prefixes/titles
+  s = s
+    .replace(/\bكول\s*سنتر\b/g, ' ')
+    .replace(/(?:^|[\s/\\-])(د|ا|م)\s*[./]\s*/g, ' ')
+    .replace(/\b(الدكتور|دكتور|الاستاذ|استاذ|المهندس|مهندس)\b/g, ' ');
+  // Split by '-' or '/' to drop trailing governorate names like "- طرطوس"
+  const parts = s
+    .split(/[-/]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && !GOV_SUFFIX_WORDS.has(p));
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function smartMatchStaffUser(rawText: string, candidates: UserDoc[]): UserDoc | undefined {
+  const normRaw = normalizeArabicLookup(rawText);
+  if (!normRaw) return undefined;
+
+  // 1. Exact fullName or username match
+  for (const u of candidates) {
+    if (normalizeArabicLookup(u.fullName) === normRaw) return u;
+    if (u.username && normalizeArabicLookup(u.username) === normRaw) return u;
+  }
+
+  // 2. Exact stripped-ERP match (e.g. "139-د. شادي حمود - طرطوس" -> "شادي حمود")
+  const stripped = stripErpStaffDecorations(rawText);
+  if (stripped) {
+    const exactStrippedMatches = candidates.filter(
+      (u) => stripErpStaffDecorations(u.fullName) === stripped || normalizeArabicLookup(u.fullName) === stripped
+    );
+    if (exactStrippedMatches.length === 1) return exactStrippedMatches[0];
+  }
+
+  // 3. Token-subset match: all meaningful tokens of user's fullName appear inside stripped/normRaw
+  const hayTokens = new Set((stripped || normRaw).split(/[^a-z0-9\u0621-\u064a]+/).filter(Boolean));
+  const tokenMatches = candidates.filter((u) => {
+    const candClean = stripErpStaffDecorations(u.fullName) || normalizeArabicLookup(u.fullName);
+    const candTokens = candClean
+      .split(/[^a-z0-9\u0621-\u064a]+/)
+      .filter((t) => t.length >= 2);
+    if (candTokens.length === 0) return false;
+    if (candTokens.length === 1 && candTokens[0].length < 4) return false;
+    return candTokens.every((t) => hayTokens.has(t));
+  });
+
+  if (tokenMatches.length === 1) return tokenMatches[0];
+  return undefined;
 }
 
 function extractExcelCellText(cell: ExcelJS.Cell): string {
@@ -2289,6 +2406,24 @@ function extractExcelCellText(cell: ExcelJS.Cell): string {
     }
   }
   return String(val).trim();
+}
+
+function parseExcelDebtNumber(cell: ExcelJS.Cell): number {
+  const rawVal = cell.value;
+  if (typeof rawVal === 'number') {
+    return Number.isFinite(rawVal) ? Math.round(rawVal * 100) / 100 : 0;
+  }
+  if (rawVal && typeof rawVal === 'object' && 'result' in rawVal && typeof rawVal.result === 'number') {
+    return Number.isFinite(rawVal.result) ? Math.round(rawVal.result * 100) / 100 : 0;
+  }
+  let text = toAsciiDigits(extractExcelCellText(cell));
+  if (!text) return 0;
+  const isParenNegative = /^\(.*\)$/.test(text);
+  text = text.replace(/[(),$\susdUSDل.س]/g, '').replace(/٫/g, '.');
+  const num = Number(text);
+  if (!Number.isFinite(num)) return 0;
+  const signed = isParenNegative && num > 0 ? -num : num;
+  return Math.round(signed * 100) / 100;
 }
 
 app.get(
@@ -2382,8 +2517,8 @@ app.post(
       return;
     }
 
-    // Map column indexes flexibly from row 1 headers
-    const headerRow = sheet.getRow(1);
+    // Auto-detect header row within rows 1..5
+    let headerRowIndex = 1;
     let colAccountCode = 1;
     let colClientName = 2;
     let colDebt = 3;
@@ -2391,17 +2526,52 @@ app.post(
     let colSup = 5;
     let colAcc = 6;
 
-    headerRow.eachCell((cell, colNum) => {
-      const h = normalizeArabicLookup(extractExcelCellText(cell));
-      if (!h) return;
-      if (h.includes('رمز')) colAccountCode = colNum;
-      else if (h.includes('عميل')) colClientName = colNum;
-      else if (h.includes('رصيد') || h.includes('دين')) colDebt = colNum;
-      else if (h.includes('مشرف المندوبين') || (h.includes('مشرف') && !h.includes('محاسب')))
-        colSup = colNum;
-      else if (h.includes('محاسب')) colAcc = colNum;
-      else if (h.includes('مندوب')) colRep = colNum;
-    });
+    const maxHeaderScan = Math.min(5, sheet.rowCount);
+    for (let r = 1; r <= maxHeaderScan; r++) {
+      const candidateRow = sheet.getRow(r);
+      let hits = 0;
+      let tmpCode = colAccountCode;
+      let tmpName = colClientName;
+      let tmpDebt = colDebt;
+      let tmpRep = colRep;
+      let tmpSup = colSup;
+      let tmpAcc = colAcc;
+
+      candidateRow.eachCell((cell, colNum) => {
+        const h = normalizeArabicLookup(extractExcelCellText(cell));
+        if (!h) return;
+        if (h.includes('رمز') || h.includes('كود') || h.includes('رقم الحساب')) {
+          tmpCode = colNum;
+          hits += 1;
+        } else if (h.includes('عميل') || h.includes('زبون')) {
+          tmpName = colNum;
+          hits += 1;
+        } else if (h.includes('رصيد') || h.includes('دين') || h.includes('ذمه')) {
+          tmpDebt = colNum;
+          hits += 1;
+        } else if (h.includes('مشرف المندوبين') || (h.includes('مشرف') && !h.includes('محاسب'))) {
+          tmpSup = colNum;
+          hits += 1;
+        } else if (h.includes('محاسب')) {
+          tmpAcc = colNum;
+          hits += 1;
+        } else if (h.includes('مندوب')) {
+          tmpRep = colNum;
+          hits += 1;
+        }
+      });
+
+      if (hits >= 2) {
+        headerRowIndex = r;
+        colAccountCode = tmpCode;
+        colClientName = tmpName;
+        colDebt = tmpDebt;
+        colRep = tmpRep;
+        colSup = tmpSup;
+        colAcc = tmpAcc;
+        break;
+      }
+    }
 
     const db = getDb();
     const [usersSnap, clientsSnap] = await Promise.all([
@@ -2412,37 +2582,27 @@ app.post(
     const users = usersSnap.docs.map((d) =>
       normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
     );
-    const repsByKey = new Map<string, UserDoc>();
-    const supsByKey = new Map<string, UserDoc>();
-    const accsByKey = new Map<string, UserDoc>();
+    const repsList = users.filter((u) => u.role === 'rep');
+    const supsList = users.filter((u) => u.role === 'supervisor');
+    const accsList = users.filter((u) => u.role === 'accountant');
 
-    for (const u of users) {
-      const nameKey = normalizeArabicLookup(u.fullName);
-      const userKey = normalizeArabicLookup(u.username);
-      if (u.role === 'rep') {
-        if (nameKey) repsByKey.set(nameKey, u);
-        if (userKey) repsByKey.set(userKey, u);
-      } else if (u.role === 'supervisor') {
-        if (nameKey) supsByKey.set(nameKey, u);
-        if (userKey) supsByKey.set(userKey, u);
-      } else if (u.role === 'accountant') {
-        if (nameKey) accsByKey.set(nameKey, u);
-        if (userKey) accsByKey.set(userKey, u);
-      }
-    }
-
+    const existingByCodeGlobal = new Map<string, { id: string; data: Record<string, unknown> }>();
     const existingByCodeAndRep = new Map<string, { id: string; data: Record<string, unknown> }>();
     const existingByNameAndRep = new Map<string, { id: string; data: Record<string, unknown> }>();
+
     for (const cDoc of clientsSnap.docs) {
       const cData = cDoc.data() as Record<string, unknown>;
-      const repId = String(cData.repId || '');
+      const repScopeKey = String(cData.repId || '') || normalizeArabicLookup(cData.repName);
       const code = normalizeArabicLookup(cData.accountCode);
       const cname = normalizeArabicLookup(cData.clientName);
-      if (code && repId) {
-        existingByCodeAndRep.set(`${repId}::${code}`, { id: cDoc.id, data: cData });
+      if (code) {
+        existingByCodeGlobal.set(code, { id: cDoc.id, data: cData });
+        if (repScopeKey) {
+          existingByCodeAndRep.set(`${repScopeKey}::${code}`, { id: cDoc.id, data: cData });
+        }
       }
-      if (cname && repId) {
-        existingByNameAndRep.set(`${repId}::${cname}`, { id: cDoc.id, data: cData });
+      if (cname && repScopeKey) {
+        existingByNameAndRep.set(`${repScopeKey}::${cname}`, { id: cDoc.id, data: cData });
       }
     }
 
@@ -2450,22 +2610,24 @@ app.post(
     let createdCount = 0;
     let updatedCount = 0;
     let skippedCount = 0;
+    let unlinkedRepRowsCount = 0;
+    const unlinkedRepNamesSet = new Set<string>();
     const warnings: string[] = [];
 
     let batch = db.batch();
     let batchOps = 0;
 
     const totalRows = sheet.rowCount;
-    for (let rIdx = 2; rIdx <= totalRows; rIdx++) {
+    for (let rIdx = headerRowIndex + 1; rIdx <= totalRows; rIdx++) {
       const row = sheet.getRow(rIdx);
       const accountCode = extractExcelCellText(row.getCell(colAccountCode)).slice(0, 60);
       const clientName = extractExcelCellText(row.getCell(colClientName)).slice(0, 120);
-      const rawDebt = extractExcelCellText(row.getCell(colDebt)).replace(/[,$\s]/g, '');
+      const rawDebtText = extractExcelCellText(row.getCell(colDebt));
       const repText = extractExcelCellText(row.getCell(colRep));
       const supText = extractExcelCellText(row.getCell(colSup));
       const accText = extractExcelCellText(row.getCell(colAcc));
 
-      if (!accountCode && !clientName && !rawDebt && !repText && !supText && !accText) {
+      if (!accountCode && !clientName && !rawDebtText && !repText && !supText && !accText) {
         continue;
       }
 
@@ -2475,43 +2637,56 @@ app.post(
         continue;
       }
 
-      const repUser = repsByKey.get(normalizeArabicLookup(repText));
+      const repUser = smartMatchStaffUser(repText, repsList);
+      const supUser = smartMatchStaffUser(supText, supsList);
+      const accUser = smartMatchStaffUser(accText, accsList);
+
+      const resolvedRepId = repUser ? repUser.id : '';
+      const resolvedRepName = repUser
+        ? repUser.fullName
+        : repText.trim().slice(0, 120) || 'غير محدد';
+      const resolvedSupId = supUser
+        ? supUser.id
+        : repUser?.supervisorId || null;
+      const resolvedAccId = accUser
+        ? accUser.id
+        : repUser?.accountantId || null;
+
       if (!repUser) {
-        skippedCount += 1;
-        warnings.push(
-          `السطر ${rIdx} (${clientName}): لم يتم العثور على المندوب "${repText || 'فارغ'}".`
-        );
-        continue;
+        unlinkedRepRowsCount += 1;
+        if (resolvedRepName) unlinkedRepNamesSet.add(resolvedRepName);
       }
 
-      const supUser = supText ? supsByKey.get(normalizeArabicLookup(supText)) : undefined;
-      const accUser = accText ? accsByKey.get(normalizeArabicLookup(accText)) : undefined;
-      const resolvedSupId = supUser ? supUser.id : repUser.supervisorId || null;
-      const resolvedAccId = accUser ? accUser.id : repUser.accountantId || null;
+      const debtBalanceUsd = parseExcelDebtNumber(row.getCell(colDebt));
+      const repScopeKey = resolvedRepId || normalizeArabicLookup(resolvedRepName);
+      const normCode = normalizeArabicLookup(accountCode);
+      const normClientName = normalizeArabicLookup(clientName);
 
-      const parsedDebt = Number(rawDebt || 0);
-      const debtBalanceUsd = Number.isFinite(parsedDebt)
-        ? Math.round(parsedDebt * 100) / 100
-        : 0;
-
-      const codeKey = accountCode
-        ? `${repUser.id}::${normalizeArabicLookup(accountCode)}`
-        : '';
-      const nameKey = `${repUser.id}::${normalizeArabicLookup(clientName)}`;
       const matched =
-        (codeKey ? existingByCodeAndRep.get(codeKey) : undefined) ||
-        existingByNameAndRep.get(nameKey);
+        (normCode && repScopeKey ? existingByCodeAndRep.get(`${repScopeKey}::${normCode}`) : undefined) ||
+        (normCode ? existingByCodeGlobal.get(normCode) : undefined) ||
+        (repScopeKey ? existingByNameAndRep.get(`${repScopeKey}::${normClientName}`) : undefined);
 
       if (matched) {
         const ref = db.collection('clients').doc(matched.id);
+        const existingRepId = String(matched.data.repId || '');
+        const existingSupId =
+          typeof matched.data.supervisorId === 'string' && matched.data.supervisorId
+            ? matched.data.supervisorId
+            : null;
+        const existingAccId =
+          typeof matched.data.accountantId === 'string' && matched.data.accountantId
+            ? matched.data.accountantId
+            : null;
+
         batch.update(ref, {
           accountCode: accountCode || String(matched.data.accountCode || ''),
           clientName,
           debtBalanceUsd,
-          repId: repUser.id,
-          repName: repUser.fullName,
-          supervisorId: resolvedSupId,
-          accountantId: resolvedAccId,
+          repId: resolvedRepId || existingRepId,
+          repName: resolvedRepId ? resolvedRepName : (resolvedRepName || String(matched.data.repName || '')),
+          supervisorId: resolvedSupId ?? existingSupId,
+          accountantId: resolvedAccId ?? existingAccId,
           updatedAt: now,
         });
         updatedCount += 1;
@@ -2520,14 +2695,14 @@ app.post(
         const newClient: ClientDoc = {
           id: newId,
           accountCode,
-          repId: repUser.id,
-          repName: repUser.fullName,
+          repId: resolvedRepId,
+          repName: resolvedRepName,
           supervisorId: resolvedSupId,
           accountantId: resolvedAccId,
           clientName,
           clientType: 'pharmacy',
           clientPhone: '',
-          governorate: repUser.governorate || '',
+          governorate: repUser?.governorate || supUser?.governorate || '',
           area: '',
           debtBalanceUsd,
           hasGps: false,
@@ -2539,8 +2714,12 @@ app.post(
         };
         const ref = db.collection('clients').doc(newId);
         batch.set(ref, newClient);
-        if (codeKey) existingByCodeAndRep.set(codeKey, { id: newId, data: newClient as unknown as Record<string, unknown> });
-        existingByNameAndRep.set(nameKey, { id: newId, data: newClient as unknown as Record<string, unknown> });
+        const entry = { id: newId, data: newClient as unknown as Record<string, unknown> };
+        if (normCode) {
+          existingByCodeGlobal.set(normCode, entry);
+          if (repScopeKey) existingByCodeAndRep.set(`${repScopeKey}::${normCode}`, entry);
+        }
+        if (repScopeKey) existingByNameAndRep.set(`${repScopeKey}::${normClientName}`, entry);
         createdCount += 1;
       }
 
@@ -2561,8 +2740,68 @@ app.post(
       createdCount,
       updatedCount,
       skippedCount,
+      unlinkedRepRowsCount,
+      unlinkedRepNames: Array.from(unlinkedRepNamesSet).slice(0, 30),
       warnings: warnings.slice(0, 20),
     });
+  })
+);
+
+app.post(
+  '/api/admin/clients/link-rep',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const fromRepName = typeof req.body?.fromRepName === 'string' ? req.body.fromRepName.trim() : '';
+    const toRepId = typeof req.body?.toRepId === 'string' ? req.body.toRepId.trim() : '';
+    if (!fromRepName || !toRepId) {
+      res.status(400).json({ error: 'يرجى تحديد اسم المندوب المستورد وحساب المندوب المستهدف.' });
+      return;
+    }
+
+    const db = getDb();
+    const repSnap = await db.collection('users').doc(toRepId).get();
+    if (!repSnap.exists) {
+      res.status(404).json({ error: 'حساب المندوب المحدد غير موجود.' });
+      return;
+    }
+    const repUser = normalizeUserDoc(repSnap.id, repSnap.data() as Record<string, unknown>);
+    if (repUser.role !== 'rep') {
+      res.status(400).json({ error: 'الحساب المحدد ليس حساب مندوب ميداني.' });
+      return;
+    }
+
+    const unlinkedSnap = await db.collection('clients').where('repId', '==', '').get();
+    const now = new Date().toISOString();
+    let updatedCount = 0;
+    let batch = db.batch();
+    let batchOps = 0;
+
+    for (const docItem of unlinkedSnap.docs) {
+      const cData = docItem.data() as Record<string, unknown>;
+      if (String(cData.repName || '').trim() === fromRepName) {
+        batch.update(docItem.ref, {
+          repId: repUser.id,
+          repName: repUser.fullName,
+          supervisorId: cData.supervisorId || repUser.supervisorId || null,
+          accountantId: cData.accountantId || repUser.accountantId || null,
+          updatedAt: now,
+        });
+        updatedCount += 1;
+        batchOps += 1;
+        if (batchOps >= 400) {
+          await batch.commit();
+          batch = db.batch();
+          batchOps = 0;
+        }
+      }
+    }
+
+    if (batchOps > 0) {
+      await batch.commit();
+    }
+
+    res.json({ ok: true, updatedCount, repName: repUser.fullName });
   })
 );
 

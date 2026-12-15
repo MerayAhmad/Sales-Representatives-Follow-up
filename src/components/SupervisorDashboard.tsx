@@ -361,16 +361,16 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
     >();
 
     for (const c of filteredClients) {
-      const repId = c.repId || 'unknown';
-      const repName = c.repName || repNameById.get(repId) || 'مندوب غير محدد';
-      const existing = map.get(repId);
+      const repKey = c.repId || (c.repName ? `unlinked::${c.repName}` : 'unknown');
+      const repName = (c.repId ? repNameById.get(c.repId) : '') || c.repName || 'مندوب غير محدد';
+      const existing = map.get(repKey);
       const debt = Number(c.debtBalanceUsd ?? 0);
       if (existing) {
         existing.clients.push(c);
         existing.totalDebtUsd += debt;
       } else {
-        map.set(repId, {
-          repId,
+        map.set(repKey, {
+          repId: repKey,
           repName,
           supervisorName: c.supervisorName || '',
           accountantName: c.accountantName || '',

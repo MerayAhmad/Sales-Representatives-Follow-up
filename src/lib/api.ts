@@ -314,6 +314,8 @@ export interface ExcelImportResult {
   createdCount: number;
   updatedCount: number;
   skippedCount: number;
+  unlinkedRepRowsCount?: number;
+  unlinkedRepNames?: string[];
   warnings: string[];
 }
 
@@ -331,6 +333,16 @@ export async function importClientsExcel(file: File): Promise<ExcelImportResult>
   return apiFetch('/api/admin/clients/import', {
     method: 'POST',
     body: JSON.stringify({ fileName: file.name, base64 }),
+  });
+}
+
+export async function linkUnlinkedClientsRep(
+  fromRepName: string,
+  toRepId: string
+): Promise<{ updatedCount: number; repName: string }> {
+  return apiFetch('/api/admin/clients/link-rep', {
+    method: 'POST',
+    body: JSON.stringify({ fromRepName, toRepId }),
   });
 }
 

@@ -29,6 +29,7 @@ import {
   fetchAdminUsers,
   fetchClients,
   importClientsExcel,
+  linkUnlinkedClientsRep,
   updateAdminProfile,
   updateAdminUser,
   type ExcelImportResult,
@@ -230,6 +231,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {
         repId: string;
         repName: string;
+        isUnlinkedRep: boolean;
         supervisorName: string;
         accountantName: string;
         totalDebtUsd: number;
@@ -237,19 +239,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
     >();
     for (const c of filteredClients) {
-      const repId = c.repId || 'unknown';
-      const repName = c.repName || userNameById.get(repId) || 'مندوب غير محدد';
+      const hasRepAccount = Boolean(c.repId);
+      const repKey = c.repId || (c.repName ? `unlinked::${c.repName}` : 'unknown');
+      const repName = (hasRepAccount ? userNameById.get(c.repId) : '') || c.repName || 'مندوب غير محدد';
       const supervisorName = c.supervisorName || 'غير مربوط بمشرف';
       const accountantName = c.accountantName || 'غير مربوط بمحاسب';
       const debt = Number(c.debtBalanceUsd ?? 0);
-      const existing = map.get(repId);
+      const existing = map.get(repKey);
       if (existing) {
         existing.clients.push(c);
         existing.totalDebtUsd += debt;
       } else {
-        map.set(repId, {
-          repId,
+        map.set(repKey, {
+          repId: repKey,
           repName,
+          isUnlinkedRep: !hasRepAccount,
           supervisorName,
           accountantName,
           totalDebtUsd: debt,
@@ -448,6 +452,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setActionError(err instanceof Error ? err.message : 'تعذر استيراد ملف إكسيل.');
     } finally {
       setImportingExcel(false);
+    }
+  };
+
+  const handleLinkImportedRepGroup = async (fromRepName: string, toRepId: string) => {
+    if (!toRepId) return;
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(`link_${fromRepName}`);
+    try {
+      const res = await linkUnlinkedClientsRep(fromRepName, toRepId);
+      setFeedbackMsg(`تم ربط ${res.updatedCount} عميل من "${fromRepName}" بحساب المندوب ${res.repName}.`);
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر ربط العملاء بحساب المندوب.');
+    } finally {
+      setBusyUserId(null);
     }
   };
 
@@ -1157,7 +1177,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {importSummary && (
-              <div className="rounded-2xl border border-teal-200 bg-teal-50/70 p-4 text-xs text-teal-950">
+              <div className="rounded-2xl border border-teal-200 bg-teal-50/70 p-4 text-xs text-teal-950 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <p className="font-bold">
                     ملخص الاستيراد: أُضيف {importSummary.createdCount} · حُدّث{' '}
@@ -1171,8 +1191,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     إخفاء
                   </button>
                 </div>
+                {Boolean(importSummary.unlinkedRepRowsCount) && (
+                  <p className="text-[11px] text-amber-900">
+                    تم استيراد {importSummary.unlinkedRepRowsCount} عميل بمندوبين غير مربوطين بحساب
+                    مستخدم مسجّل بعد
+                    {importSummary.unlinkedRepNames && importSummary.unlinkedRepNames.length > 0
+                      ? ` (${importSummary.unlinkedRepNames.slice(0, 6).join('، ')}${
+                          importSummary.unlinkedRepNames.length > 6 ? '...' : ''
+                        })`
+                      : ''}
+                    ؛ يمكنك ربط أي مجموعة مباشرة بحساب مندوب من القائمة أدناه أو سيتم ربطها تلقائياً
+                    عند تفعيل حساب المندوب.
+                  </p>
+                )}
                 {importSummary.warnings.length > 0 && (
-                  <ul className="mt-2 list-disc space-y-0.5 pr-4 text-[11px] text-amber-900">
+                  <ul className="list-disc space-y-0.5 pr-4 text-[11px] text-amber-900">
                     {importSummary.warnings.slice(0, 10).map((w, idx) => (
                       <li key={idx}>{w}</li>
                     ))}
@@ -1301,13 +1334,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       key={group.repId}
                       className="overflow-hidden rounded-2xl border border-slate-200 bg-white"
                     >
-                      <button
-                        type="button"
-                        aria-expanded={isOpen}
-                        onClick={() => toggleRepGroup(group.repId)}
-                        className="flex min-h-[56px] w-full items-center justify-between gap-4 px-5 py-3.5 text-right transition-colors hover:bg-slate-50"
-                      >
-                        <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="flex min-h-[56px] w-full flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-colors hover:bg-slate-50">
+                        <button
+                          type="button"
+                          aria-expanded={isOpen}
+                          onClick={() => toggleRepGroup(group.repId)}
+                          className="flex flex-1 flex-wrap items-center gap-2.5 text-right min-w-[240px]"
+                        >
                           <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-teal-50 text-teal-700 shrink-0">
                             {isOpen ? (
                               <ChevronDown className="h-4 w-4" />
@@ -1316,17 +1349,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             )}
                           </span>
                           <div>
-                            <p className="text-sm font-bold text-slate-900">
-                              المندوب: {group.repName}
-                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="text-sm font-bold text-slate-900">
+                                المندوب: {group.repName}
+                              </p>
+                              {group.isUnlinkedRep && (
+                                <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 border border-amber-200">
+                                  مستورد — غير مربوط بحساب
+                                </span>
+                              )}
+                            </div>
                             <p className="mt-0.5 text-xs text-slate-500">
                               المشرف المسؤول: {group.supervisorName} · المحاسب المسؤول:{' '}
                               {group.accountantName}
                             </p>
                           </div>
-                        </div>
+                        </button>
 
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {group.isUnlinkedRep && allReps.length > 0 && (
+                            <select
+                              disabled={busyUserId === `link_${group.repName}`}
+                              defaultValue=""
+                              onChange={(e) =>
+                                void handleLinkImportedRepGroup(group.repName, e.target.value)
+                              }
+                              className="min-h-[34px] rounded-xl border border-slate-300 bg-white px-2.5 text-xs text-slate-700 focus:border-teal-700 focus:outline-none disabled:opacity-50"
+                            >
+                              <option value="">ربط بحساب مندوب...</option>
+                              {allReps.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  {r.fullName}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                           <span
                             className="font-mono-tabular rounded-xl border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-bold text-amber-800"
                             dir="ltr"
@@ -1337,7 +1394,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {group.clients.length} عميل
                           </span>
                         </div>
-                      </button>
+                      </div>
 
                       {isOpen && (
                         <div className="border-t border-slate-200">
