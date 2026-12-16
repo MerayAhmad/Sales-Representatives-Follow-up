@@ -50,11 +50,16 @@ import {
 interface RepFieldWorkspaceProps {
   user: UserProfile;
   isOnline: boolean;
+  refreshTick?: number;
 }
 
 type RepTab = 'new' | 'clients' | 'outbox' | 'history';
 
-export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOnline }) => {
+export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({
+  user,
+  isOnline,
+  refreshTick = 0,
+}) => {
   const [activeTab, setActiveTab] = useState<RepTab>('new');
   const [outboxJourneys, setOutboxJourneys] = useState<LocalOutboxJourney[]>([]);
   const [legacyOutbox, setLegacyOutbox] = useState<LocalOutboxReport[]>([]);
@@ -125,7 +130,7 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
     refreshOutbox();
     loadClientsList();
     loadSyncedHistory();
-  }, [refreshOutbox, loadClientsList, loadSyncedHistory]);
+  }, [refreshOutbox, loadClientsList, loadSyncedHistory, refreshTick]);
 
   const handleSyncAll = useCallback(async () => {
     if (!isOnline || syncingAll || !getAuthToken()) return;
@@ -395,8 +400,11 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
             </div>
           ) : (
             <div className="divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200 bg-white">
-              {queuedJourneys.map((j) => (
-                <div key={j.id} className="p-4 sm:p-5">
+              {queuedJourneys.map((j, idx) => (
+                <div
+                  key={j.id}
+                  className={`p-4 sm:p-5 ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'}`}
+                >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <h3 className="text-base font-bold text-slate-900">
@@ -464,8 +472,11 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                 </div>
               ))}
 
-              {legacyOutbox.map((item) => (
-                <div key={item.clientReportId} className="p-4 sm:p-5">
+              {legacyOutbox.map((item, idx) => (
+                <div
+                  key={item.clientReportId}
+                  className={`p-4 sm:p-5 ${(queuedJourneys.length + idx) % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'}`}
+                >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <h3 className="text-base font-bold text-slate-900">{item.clientName}</h3>
@@ -543,8 +554,11 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
             </div>
           ) : (
             <div className="divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200 bg-white">
-              {syncedJourneys.map((journey) => (
-                <div key={journey.id} className="p-4 sm:p-5">
+              {syncedJourneys.map((journey, idx) => (
+                <div
+                  key={journey.id}
+                  className={`p-4 sm:p-5 ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'}`}
+                >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -555,6 +569,21 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                         <h3 className="text-sm font-bold text-slate-900">
                           {journey.eventCount} حركات مسجلة
                         </h3>
+                        {journey.editApprovalStatus === 'requested' && (
+                          <span className="rounded-lg bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 border border-amber-200">
+                            بانتظار موافقة المحاسب على التعديل
+                          </span>
+                        )}
+                        {journey.editApprovalStatus === 'approved' && (
+                          <span className="rounded-lg bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 border border-emerald-200">
+                            مسموح بالتعديل الآن
+                          </span>
+                        )}
+                        {journey.editApprovalStatus === 'rejected' && (
+                          <span className="rounded-lg bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700 border border-red-200">
+                            تم رفض طلب التعديل
+                          </span>
+                        )}
                       </div>
                       <p className="mt-1 text-xs text-slate-500">
                         <span className="font-mono-tabular">
@@ -584,7 +613,7 @@ export const RepFieldWorkspace: React.FC<RepFieldWorkspaceProps> = ({ user, isOn
                         onClick={() => setSelectedJourney(journey)}
                         className="min-h-[36px] rounded-xl border border-teal-700 px-3 py-1 text-xs font-semibold text-teal-800 hover:bg-teal-50"
                       >
-                        إظهار التفاصيل
+                        {journey.editApprovalStatus === 'approved' ? 'فتح وتعديل' : 'إظهار التفاصيل'}
                       </button>
                     </div>
                   </div>

@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, LogOut, WifiOff } from 'lucide-react';
+import { CheckCircle2, LogOut, UserCog, WifiOff } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthGate } from './components/AuthGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { JourneyDetailDrawer } from './components/JourneyDetailDrawer';
 import { NotificationsPanel } from './components/NotificationsPanel';
 import { PendingApprovalScreen } from './components/PendingApprovalScreen';
+import { ProfileSettingsModal } from './components/ProfileSettingsModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { RepFieldWorkspace } from './components/RepFieldWorkspace';
 import { SupervisorDashboard } from './components/SupervisorDashboard';
@@ -31,7 +32,8 @@ function AppShell() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [approvalBanner, setApprovalBanner] = useState<string | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
-  const [adminViewMode, setAdminViewMode] = useState<'admin' | 'supervisor' | 'rep'>('admin');
+  const [adminViewMode, setAdminViewMode] = useState<'admin' | 'supervisor'>('admin');
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [notificationJourney, setNotificationJourney] = useState<JourneyReport | null>(null);
   const [notificationError, setNotificationError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -211,6 +213,15 @@ function AppShell() {
               }
               onOpenReport={handleOpenJourneyFromNotification}
             />
+            <button
+              type="button"
+              onClick={() => setProfileModalOpen(true)}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              title="حسابي وتعديل البيانات"
+            >
+              <UserCog className="h-4 w-4 text-teal-700" />
+              <span className="hidden sm:inline">حسابي</span>
+            </button>
             <PWAInstallButton compact />
             <button
               type="button"
@@ -294,17 +305,6 @@ function AppShell() {
               >
                 لوحة التقارير
               </button>
-              <button
-                type="button"
-                onClick={() => setAdminViewMode('rep')}
-                className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  adminViewMode === 'rep'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                نموذج المندوب
-              </button>
             </div>
           ) : (
             <span className="text-xs font-semibold text-teal-800">
@@ -334,16 +334,25 @@ function AppShell() {
             refreshTick={refreshTick}
             onProfileUpdated={(updated) => setProfile(updated)}
           />
-        ) : adminViewMode === 'supervisor' ? (
-          <SupervisorDashboard user={profile} isOnline={isOnline} refreshTick={refreshTick} />
         ) : (
-          <RepFieldWorkspace user={profile} isOnline={isOnline} />
+          <SupervisorDashboard user={profile} isOnline={isOnline} refreshTick={refreshTick} />
         )
       ) : profile.role === 'supervisor' || profile.role === 'accountant' ? (
         <SupervisorDashboard user={profile} isOnline={isOnline} refreshTick={refreshTick} />
       ) : (
-        <RepFieldWorkspace user={profile} isOnline={isOnline} />
+        <RepFieldWorkspace user={profile} isOnline={isOnline} refreshTick={refreshTick} />
       )}
+
+      <ProfileSettingsModal
+        open={profileModalOpen}
+        user={profile}
+        isOnline={isOnline}
+        onClose={() => setProfileModalOpen(false)}
+        onSaved={(updated) => {
+          setProfile(updated);
+          setRefreshTick((t) => t + 1);
+        }}
+      />
 
       <JourneyDetailDrawer
         journey={notificationJourney}

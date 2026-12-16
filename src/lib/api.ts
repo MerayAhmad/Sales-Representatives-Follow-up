@@ -239,7 +239,10 @@ export async function updateAdminUser(
     governorate?: string;
     territory?: string;
     fullName?: string;
+    username?: string;
     phone?: string;
+    email?: string;
+    newPassword?: string;
   }
 ): Promise<UserProfile> {
   const data = await apiFetch<{ user: Record<string, unknown> }>(
@@ -250,6 +253,12 @@ export async function updateAdminUser(
     }
   );
   return normalizeServerUser(data.user);
+}
+
+export async function deleteAdminUser(userId: string): Promise<void> {
+  await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function fetchSupervisorTeam(): Promise<UserProfile[]> {
@@ -285,6 +294,35 @@ export async function syncClientRecord(payload: {
   return data.client;
 }
 
+export async function updateClientRecord(
+  clientId: string,
+  updates: {
+    accountCode?: string;
+    clientName: string;
+    clientType: string;
+    clientTypeCustom?: string;
+    clientPhone?: string;
+    governorate?: string;
+    area?: string;
+    debtBalanceUsd?: number;
+  }
+): Promise<ClientRecord> {
+  const data = await apiFetch<{ client: ClientRecord }>(
+    `/api/clients/${encodeURIComponent(clientId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    }
+  );
+  return data.client;
+}
+
+export async function deleteClientRecord(clientId: string): Promise<void> {
+  await apiFetch(`/api/clients/${encodeURIComponent(clientId)}`, {
+    method: 'DELETE',
+  });
+}
+
 export async function downloadClientsExcelTemplate(): Promise<void> {
   const headers = new Headers();
   headers.set('X-Requested-With', 'akbaytara-spa');
@@ -310,16 +348,29 @@ export async function downloadClientsExcelTemplate(): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
+export interface AutoCreatedExcelUser {
+  id: string;
+  role: UserProfile['role'];
+  fullName: string;
+  username: string;
+  tempPassword: string;
+}
+
 export interface ExcelImportResult {
   createdCount: number;
   updatedCount: number;
+  unchangedCount?: number;
   skippedCount: number;
   unlinkedRepRowsCount?: number;
   unlinkedRepNames?: string[];
+  autoCreatedUsers?: AutoCreatedExcelUser[];
   warnings: string[];
 }
 
-export async function importClientsExcel(file: File): Promise<ExcelImportResult> {
+export async function importClientsExcel(
+  file: File,
+  defaultPassword?: string
+): Promise<ExcelImportResult> {
   if (file.size > 5 * 1024 * 1024) {
     throw new ApiError(400, 'حجم ملف الإكسيل يجب ألا يتجاوز ٥ ميغابايت.');
   }
@@ -332,7 +383,11 @@ export async function importClientsExcel(file: File): Promise<ExcelImportResult>
 
   return apiFetch('/api/admin/clients/import', {
     method: 'POST',
-    body: JSON.stringify({ fileName: file.name, base64 }),
+    body: JSON.stringify({
+      fileName: file.name,
+      base64,
+      ...(defaultPassword && defaultPassword.trim() ? { defaultPassword: defaultPassword.trim() } : {}),
+    }),
   });
 }
 
@@ -346,6 +401,23 @@ export async function linkUnlinkedClientsRep(
   });
 }
 
+export async function updateMyProfile(payload: {
+  fullName: string;
+  username: string;
+  phone: string;
+  email: string;
+  governorate: string;
+  territory: string;
+  currentPassword?: string;
+  newPassword?: string;
+}): Promise<UserProfile> {
+  const data = await apiFetch<{ user: Record<string, unknown> }>('/api/auth/me', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+  return normalizeServerUser(data.user);
+}
+
 export async function updateAdminProfile(payload: {
   fullName: string;
   username: string;
@@ -356,9 +428,5 @@ export async function updateAdminProfile(payload: {
   currentPassword?: string;
   newPassword?: string;
 }): Promise<UserProfile> {
-  const data = await apiFetch<{ user: Record<string, unknown> }>('/api/admin/profile', {
-    method: 'PATCH',
-    body: JSON.stringify(payload),
-  });
-  return normalizeServerUser(data.user);
+  return updateMyProfile(payload);
 }

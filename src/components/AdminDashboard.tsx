@@ -12,12 +12,15 @@ import {
   Image as ImageIcon,
   LayoutGrid,
   Link2,
+  Loader2,
   MapPin,
   Mic,
   Navigation,
+  Pencil,
   Search,
   Settings,
   ShieldCheck,
+  Trash2,
   Upload,
   UserCheck,
   Users,
@@ -25,6 +28,8 @@ import {
   X,
 } from 'lucide-react';
 import {
+  deleteAdminUser,
+  deleteClientRecord,
   downloadClientsExcelTemplate,
   fetchAdminUsers,
   fetchClients,
@@ -36,9 +41,9 @@ import {
 } from '../lib/api';
 import { cacheUserProfile } from '../lib/offlineDb';
 import {
+  deleteSyncedJourney,
   exportClientsToCsv,
   exportJourneysToCsv,
-  exportJourneysToJson,
   fetchJourneys,
 } from '../lib/syncService';
 import { JourneyDetailDrawer } from './JourneyDetailDrawer';
@@ -98,8 +103,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Excel template & import state
   const [downloadingTemplate, setDownloadingTemplate] = useState(false);
   const [importingExcel, setImportingExcel] = useState(false);
+  const [defaultImportPassword, setDefaultImportPassword] = useState('');
   const [importSummary, setImportSummary] = useState<ExcelImportResult | null>(null);
   const excelInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Admin account full edit & delete state (#5, #8, #9)
+  const [editingAccount, setEditingAccount] = useState<UserProfile | null>(null);
+  const [editAccountForm, setEditAccountForm] = useState({
+    fullName: '',
+    username: '',
+    role: 'rep' as UserProfile['role'],
+    governorate: SYRIAN_GOVERNORATES[0],
+    territory: '',
+    phone: '',
+    email: '',
+    status: 'active' as UserProfile['status'],
+    supervisorId: '',
+    accountantId: '',
+    newPassword: '',
+  });
+  const [savingAccount, setSavingAccount] = useState(false);
+  const [accountModalError, setAccountModalError] = useState<string | null>(null);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [confirmDeleteClientId, setConfirmDeleteClientId] = useState<string | null>(null);
+  const [confirmDeleteJourneyId, setConfirmDeleteJourneyId] = useState<string | null>(null);
 
   // Admin Clients filter state
   const [clientSearch, setClientSearch] = useState('');
@@ -437,15 +464,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     e.target.value = '';
     if (!file) return;
 
+    const trimmedPwd = defaultImportPassword.trim();
+    if (trimmedPwd && trimmedPwd.length < 6) {
+      setActionError('كلمة المرور الافتراضية للحسابات الجديدة يجب أن لا تقل عن ٦ أحرف.');
+      return;
+    }
+
     setActionError(null);
     setFeedbackMsg(null);
     setImportSummary(null);
     setImportingExcel(true);
     try {
-      const res = await importClientsExcel(file);
+      const res = await importClientsExcel(file, trimmedPwd || undefined);
       setImportSummary(res);
+      const autoCount = res.autoCreatedUsers?.length || 0;
       setFeedbackMsg(
-        `تم استيراد ملف إكسيل بنجاح: أُضيف ${res.createdCount} عميل جديد، وحُدّث ${res.updatedCount} عميل.`
+        `تم الاستيراد بنجاح: أُضيف ${res.createdCount} عميل جديد، حُدّث ${res.updatedCount}، بدون تغيير ${
+          res.unchangedCount ?? 0
+        }${autoCount > 0 ? `، وتم إنشاء ${autoCount} حساب تلقائياً` : ''}.`
       );
       await loadAll();
     } catch (err) {
@@ -576,6 +612,117 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const openEditAccountModal = (acc: UserProfile) => {
+    setEditingAccount(acc);
+    setAccountModalError(null);
+    setEditAccountForm({
+      fullName: acc.fullName,
+      username: acc.username,
+      role: acc.role,
+      governorate: acc.governorate || SYRIAN_GOVERNORATES[0],
+      territory: acc.territory || '',
+      phone: acc.phone || '',
+      email: acc.email || '',
+      status: acc.status,
+      supervisorId: acc.supervisorId || '',
+      accountantId: acc.accountantId || '',
+      newPassword: '',
+    });
+  };
+
+  const handleSaveEditAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAccount) return;
+    setAccountModalError(null);
+
+    if (editAccountForm.fullName.trim().length < 2) {
+      setAccountModalError('يرجى إدخال الاسم الكامل.');
+      return;
+    }
+    if (editAccountForm.username.trim().length < 3) {
+      setAccountModalError('اسم المستخدم يجب أن لا يقل عن ٣ أحرف.');
+      return;
+    }
+    if (editAccountForm.newPassword.trim() && editAccountForm.newPassword.trim().length < 6) {
+      setAccountModalError('كلمة المرور الجديدة يجب أن لا تقل عن ٦ أحرف.');
+      return;
+    }
+
+    setSavingAccount(true);
+    try {
+      await updateAdminUser(editingAccount.id, {
+        fullName: editAccountForm.fullName.trim(),
+        username: editAccountForm.username.trim(),
+        role: editAccountForm.role === 'admin' ? undefined : editAccountForm.role,
+        governorate: editAccountForm.governorate,
+        territory: editAccountForm.territory.trim(),
+        phone: editAccountForm.phone.trim(),
+        email: editAccountForm.email.trim(),
+        status: editAccountForm.status,
+        supervisorId:
+          editAccountForm.role === 'rep' ? editAccountForm.supervisorId || null : null,
+        accountantId:
+          editAccountForm.role === 'rep' ? editAccountForm.accountantId || null : null,
+        newPassword: editAccountForm.newPassword.trim() || undefined,
+      });
+      setFeedbackMsg(`تم تحديث معلومات حساب "${editAccountForm.fullName.trim()}" بنجاح.`);
+      setEditingAccount(null);
+      await loadAll();
+    } catch (err) {
+      setAccountModalError(err instanceof Error ? err.message : 'تعذر تعديل الحساب.');
+    } finally {
+      setSavingAccount(false);
+    }
+  };
+
+  const handleDeleteAccount = async (acc: UserProfile) => {
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(acc.id);
+    try {
+      await deleteAdminUser(acc.id);
+      setConfirmDeleteUserId(null);
+      setFeedbackMsg(`تم حذف حساب "${acc.fullName}" نهائياً.`);
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر حذف الحساب.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleDeleteClient = async (c: ClientRecord) => {
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(c.id);
+    try {
+      await deleteClientRecord(c.id);
+      setConfirmDeleteClientId(null);
+      setFeedbackMsg(`تم حذف العميل "${c.clientName}" نهائياً.`);
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر حذف العميل.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleDeleteJourney = async (j: JourneyReport) => {
+    setActionError(null);
+    setFeedbackMsg(null);
+    setBusyUserId(j.id);
+    try {
+      await deleteSyncedJourney(j.id);
+      setConfirmDeleteJourneyId(null);
+      setFeedbackMsg(`تم حذف الرحلة "${j.tripCode}" نهائياً.`);
+      await loadAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'تعذر حذف الرحلة.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
   return (
     <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-6 px-4 py-6 sm:px-6 lg:flex-row">
       <input
@@ -690,15 +837,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 <FileSpreadsheet className="h-4 w-4" />
                 <span>تصدير الرحلات CSV</span>
-              </button>
-              <button
-                type="button"
-                disabled={filteredJourneys.length === 0}
-                onClick={() => exportJourneysToJson(filteredJourneys)}
-                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-              >
-                <Download className="h-4 w-4" />
-                <span>تصدير JSON</span>
               </button>
             </div>
           )}
@@ -826,8 +964,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             ) : (
               <div className="divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200 bg-white">
-                {pendingUsers.map((reqUser) => (
-                  <div key={reqUser.id} className="p-5">
+                {pendingUsers.map((reqUser, idx) => (
+                  <div
+                    key={reqUser.id}
+                    className={`p-5 ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'}`}
+                  >
                     <div className="flex flex-wrap items-start justify-between gap-4">
                       <div>
                         <h3 className="text-base font-bold text-slate-900">
@@ -1074,10 +1215,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </p>
               ) : (
                 <div className="divide-y divide-slate-100">
-                  {allReps.map((rep) => (
+                  {allReps.map((rep, idx) => (
                     <div
                       key={rep.id}
-                      className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
+                      className={`flex flex-wrap items-center justify-between gap-4 px-5 py-4 ${
+                        idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'
+                      }`}
                     >
                       <div>
                         <p className="text-sm font-bold text-slate-900">{rep.fullName}</p>
@@ -1176,12 +1319,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
+            {/* Optional Default Password for Auto-Created Accounts during Excel Import */}
+            <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs">
+              <label className="font-semibold text-slate-700 whitespace-nowrap">
+                كلمة مرور افتراضية للحسابات المستوردة الجديدة (اختياري):
+              </label>
+              <input
+                type="text"
+                maxLength={64}
+                value={defaultImportPassword}
+                onChange={(e) => setDefaultImportPassword(e.target.value)}
+                placeholder="اتركه فارغاً لتوليد كلمة مرور عشوائية لكل حساب (٦ أحرف فأكثر)"
+                className="min-h-[38px] min-w-[260px] flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs focus:border-teal-700 focus:bg-white focus:outline-none"
+              />
+            </div>
+
             {importSummary && (
-              <div className="rounded-2xl border border-teal-200 bg-teal-50/70 p-4 text-xs text-teal-950 space-y-2">
+              <div className="rounded-2xl border border-teal-200 bg-teal-50/70 p-4 text-xs text-teal-950 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <p className="font-bold">
                     ملخص الاستيراد: أُضيف {importSummary.createdCount} · حُدّث{' '}
-                    {importSummary.updatedCount} · متجاوز {importSummary.skippedCount}
+                    {importSummary.updatedCount} · بدون تغيير {importSummary.unchangedCount ?? 0} ·
+                    متجاوز {importSummary.skippedCount}
                   </p>
                   <button
                     type="button"
@@ -1191,17 +1350,59 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     إخفاء
                   </button>
                 </div>
+
+                {importSummary.autoCreatedUsers && importSummary.autoCreatedUsers.length > 0 && (
+                  <div className="overflow-hidden rounded-xl border border-teal-200 bg-white">
+                    <div className="border-b border-teal-100 bg-teal-50 px-3.5 py-2 font-bold text-teal-900">
+                      تم إنشاء {importSummary.autoCreatedUsers.length} حساب تلقائياً (يمكنك تعديل اسم
+                      المستخدم وكلمة المرور من قسم «جميع الحسابات»):
+                    </div>
+                    <div className="max-h-56 overflow-y-auto">
+                      <table className="w-full text-right text-xs">
+                        <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                          <tr>
+                            <th className="px-3 py-2">الاسم</th>
+                            <th className="px-3 py-2">الدور</th>
+                            <th className="px-3 py-2">اسم المستخدم</th>
+                            <th className="px-3 py-2">كلمة المرور المؤقتة</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {importSummary.autoCreatedUsers.map((au, idx) => (
+                            <tr
+                              key={au.id}
+                              className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'}
+                            >
+                              <td className="px-3 py-2 font-semibold text-slate-900">
+                                {au.fullName}
+                              </td>
+                              <td className="px-3 py-2 text-slate-700">{ROLE_LABELS[au.role]}</td>
+                              <td className="px-3 py-2 font-mono-tabular" dir="ltr">
+                                @{au.username}
+                              </td>
+                              <td
+                                className="px-3 py-2 font-mono-tabular font-bold text-teal-800"
+                                dir="ltr"
+                              >
+                                {au.tempPassword}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
                 {Boolean(importSummary.unlinkedRepRowsCount) && (
                   <p className="text-[11px] text-amber-900">
-                    تم استيراد {importSummary.unlinkedRepRowsCount} عميل بمندوبين غير مربوطين بحساب
-                    مستخدم مسجّل بعد
+                    تم استيراد {importSummary.unlinkedRepRowsCount} صف بدون اسم مندوب صالح
                     {importSummary.unlinkedRepNames && importSummary.unlinkedRepNames.length > 0
                       ? ` (${importSummary.unlinkedRepNames.slice(0, 6).join('، ')}${
                           importSummary.unlinkedRepNames.length > 6 ? '...' : ''
                         })`
                       : ''}
-                    ؛ يمكنك ربط أي مجموعة مباشرة بحساب مندوب من القائمة أدناه أو سيتم ربطها تلقائياً
-                    عند تفعيل حساب المندوب.
+                    ؛ يمكنك ربط أي مجموعة مباشرة بحساب مندوب من القائمة أدناه.
                   </p>
                 )}
                 {importSummary.warnings.length > 0 && (
@@ -1399,7 +1600,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {isOpen && (
                         <div className="border-t border-slate-200">
                           <div className="overflow-x-auto">
-                            <table className="w-full min-w-[880px] text-right text-sm">
+                            <table className="w-full min-w-[940px] text-right text-sm">
                               <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                                 <tr>
                                   <th className="px-4 py-3">رمز الحساب</th>
@@ -1410,14 +1611,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   <th className="px-4 py-3">المحافظة والعنوان</th>
                                   <th className="px-4 py-3">المشرف والمحاسب</th>
                                   <th className="px-4 py-3">GPS</th>
+                                  <th className="px-4 py-3 text-left">إجراء</th>
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-100">
-                                {group.clients.map((c) => {
+                                {group.clients.map((c, cIdx) => {
                                   const repLabel =
                                     c.repName || userNameById.get(c.repId) || group.repName;
                                   return (
-                                    <tr key={c.id} className="hover:bg-slate-50">
+                                    <tr
+                                      key={c.id}
+                                      className={`${
+                                        cIdx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'
+                                      } hover:bg-teal-50/40`}
+                                    >
                                       <td
                                         className="px-4 py-3.5 font-mono-tabular text-xs font-semibold text-slate-700"
                                         dir="ltr"
@@ -1479,6 +1686,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                           <span className="text-slate-400">—</span>
                                         )}
                                       </td>
+                                      <td className="px-4 py-3.5 text-left">
+                                        {confirmDeleteClientId === c.id ? (
+                                          <div className="flex items-center justify-end gap-1">
+                                            <button
+                                              type="button"
+                                              disabled={busyUserId === c.id}
+                                              onClick={() => handleDeleteClient(c)}
+                                              className="min-h-[32px] rounded-lg bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60"
+                                            >
+                                              {busyUserId === c.id ? '...' : 'تأكيد'}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setConfirmDeleteClientId(null)}
+                                              className="min-h-[32px] rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-600"
+                                            >
+                                              إلغاء
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteClientId(c.id)}
+                                            className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-600 hover:bg-red-50"
+                                          >
+                                            <Trash2 className="h-3.5 w-3.5" />
+                                            <span>حذف</span>
+                                          </button>
+                                        )}
+                                      </td>
                                     </tr>
                                   );
                                 })}
@@ -1508,10 +1745,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200 bg-white">
-              {users.map((acc) => (
+              {users.map((acc, idx) => (
                 <div
                   key={acc.id}
-                  className="flex flex-wrap items-center justify-between gap-4 p-4 sm:px-6"
+                  className={`flex flex-wrap items-center justify-between gap-4 p-4 sm:px-6 ${
+                    idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'
+                  }`}
                 >
                   <div>
                     <p className="text-sm font-bold text-slate-900">{acc.fullName}</p>
@@ -1523,6 +1762,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <span className="font-mono-tabular" dir="ltr">
                         @{acc.username}
                       </span>
+                      <span className="mx-1.5" aria-hidden="true">·</span>
+                      <span>{acc.governorate}</span>
                       <span className="mx-1.5" aria-hidden="true">·</span>
                       <span>{STATUS_LABELS[acc.status]}</span>
                       {acc.supervisorName && (
@@ -1548,39 +1789,79 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </p>
                   </div>
 
-                  {acc.role !== 'admin' && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        disabled={busyUserId === acc.id}
-                        value={acc.governorate}
-                        onChange={(e) => handleChangeGovernorate(acc.id, e.target.value)}
-                        className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-700 disabled:opacity-60"
-                      >
-                        {SYRIAN_GOVERNORATES.map((g) => (
-                          <option key={g} value={g}>
-                            {g}
-                          </option>
-                        ))}
-                      </select>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openEditAccountModal(acc)}
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      <Pencil className="h-3.5 w-3.5 text-teal-700" />
+                      <span>تعديل الحساب</span>
+                    </button>
 
-                      <button
-                        type="button"
-                        disabled={busyUserId === acc.id}
-                        onClick={() => handleToggleAccountStatus(acc)}
-                        className={`min-h-[38px] rounded-xl border px-3.5 py-1.5 text-xs font-semibold disabled:opacity-60 ${
-                          acc.status === 'active'
-                            ? 'border-red-200 text-red-600 hover:bg-red-50'
-                            : 'border-teal-700 bg-teal-700 text-white hover:bg-teal-800'
-                        }`}
-                      >
-                        {busyUserId === acc.id
-                          ? 'جاري التحديث...'
-                          : acc.status === 'active'
-                          ? 'إيقاف الحساب'
-                          : 'تفعيل الحساب'}
-                      </button>
-                    </div>
-                  )}
+                    {acc.role !== 'admin' && (
+                      <>
+                        <select
+                          disabled={busyUserId === acc.id}
+                          value={acc.governorate}
+                          onChange={(e) => handleChangeGovernorate(acc.id, e.target.value)}
+                          className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-700 disabled:opacity-60"
+                        >
+                          {SYRIAN_GOVERNORATES.map((g) => (
+                            <option key={g} value={g}>
+                              {g}
+                            </option>
+                          ))}
+                        </select>
+
+                        <button
+                          type="button"
+                          disabled={busyUserId === acc.id}
+                          onClick={() => handleToggleAccountStatus(acc)}
+                          className={`min-h-[38px] rounded-xl border px-3.5 py-1.5 text-xs font-semibold disabled:opacity-60 ${
+                            acc.status === 'active'
+                              ? 'border-amber-300 text-amber-800 hover:bg-amber-50'
+                              : 'border-teal-700 bg-teal-700 text-white hover:bg-teal-800'
+                          }`}
+                        >
+                          {busyUserId === acc.id
+                            ? 'جاري التحديث...'
+                            : acc.status === 'active'
+                            ? 'إيقاف الحساب'
+                            : 'تفعيل الحساب'}
+                        </button>
+
+                        {confirmDeleteUserId === acc.id ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={busyUserId === acc.id}
+                              onClick={() => handleDeleteAccount(acc)}
+                              className="min-h-[38px] rounded-xl bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60"
+                            >
+                              {busyUserId === acc.id ? '...' : 'تأكيد الحذف'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteUserId(null)}
+                              className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600"
+                            >
+                              إلغاء
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteUserId(acc.id)}
+                            className="inline-flex min-h-[38px] items-center gap-1 rounded-xl border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>حذف الحساب</span>
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -1823,15 +2104,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                           </button>
 
                                           {isRepOpen && (
-                                            <div className="divide-y divide-slate-100 border-t border-slate-100 bg-slate-50/40 pr-6">
-                                              {repGroup.journeys.map((j) => {
+                                            <div className="divide-y divide-slate-100 border-t border-slate-100 pr-6">
+                                              {repGroup.journeys.map((j, jIdx) => {
                                                 const hasAnyGps =
                                                   Boolean(j.startPoint?.hasGps) ||
                                                   j.events.some((ev) => ev.hasGps);
                                                 return (
                                                   <div
                                                     key={j.id}
-                                                    className="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
+                                                    className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3 ${
+                                                      jIdx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'
+                                                    }`}
                                                   >
                                                     <div className="min-w-0 flex-1 space-y-1">
                                                       <div className="flex flex-wrap items-center gap-2">
@@ -1855,6 +2138,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                                           )}
                                                           <span>{REVIEW_STATUS_LABELS[j.reviewStatus]}</span>
                                                         </span>
+                                                        {j.editApprovalStatus === 'requested' && (
+                                                          <span className="rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                                                            طلب تعديل معلق
+                                                          </span>
+                                                        )}
                                                         <span className="font-mono-tabular text-xs text-slate-500">
                                                           {new Date(
                                                             j.startedAtIso || j.createdAt
@@ -1892,14 +2180,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                                       </div>
                                                     </div>
 
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => setSelectedJourney(j)}
-                                                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 whitespace-nowrap shrink-0"
-                                                    >
-                                                      <Eye className="h-3.5 w-3.5" />
-                                                      <span>إظهار التفاصيل</span>
-                                                    </button>
+                                                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => setSelectedJourney(j)}
+                                                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 whitespace-nowrap shrink-0"
+                                                      >
+                                                        <Eye className="h-3.5 w-3.5" />
+                                                        <span>إظهار التفاصيل</span>
+                                                      </button>
+
+                                                      {confirmDeleteJourneyId === j.id ? (
+                                                        <div className="flex items-center gap-1">
+                                                          <button
+                                                            type="button"
+                                                            disabled={busyUserId === j.id}
+                                                            onClick={() => handleDeleteJourney(j)}
+                                                            className="min-h-[36px] rounded-xl bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60"
+                                                          >
+                                                            {busyUserId === j.id ? '...' : 'تأكيد'}
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => setConfirmDeleteJourneyId(null)}
+                                                            className="min-h-[36px] rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600"
+                                                          >
+                                                            إلغاء
+                                                          </button>
+                                                        </div>
+                                                      ) : (
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => setConfirmDeleteJourneyId(j.id)}
+                                                          className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50"
+                                                        >
+                                                          <Trash2 className="h-3.5 w-3.5" />
+                                                          <span>حذف</span>
+                                                        </button>
+                                                      )}
+                                                    </div>
                                                   </div>
                                                 );
                                               })}
@@ -2135,6 +2454,259 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
       </main>
+
+      {/* Admin Edit Account Modal (#8) */}
+      {editingAccount && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-xs"
+          onClick={() => setEditingAccount(null)}
+        >
+          <div
+            className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-900">
+                  تعديل معلومات الحساب
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {editingAccount.fullName} · @{editingAccount.username}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingAccount(null)}
+                className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditAccount} className="space-y-4 p-6">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-800">
+                    الاسم الكامل <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={100}
+                    value={editAccountForm.fullName}
+                    onChange={(e) =>
+                      setEditAccountForm({ ...editAccountForm, fullName: e.target.value })
+                    }
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 px-3 text-sm focus:border-teal-700 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-800">
+                    اسم المستخدم <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={40}
+                    value={editAccountForm.username}
+                    onChange={(e) =>
+                      setEditAccountForm({ ...editAccountForm, username: e.target.value })
+                    }
+                    dir="ltr"
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 px-3 text-right text-sm focus:border-teal-700 focus:outline-none"
+                  />
+                </div>
+
+                {editingAccount.role !== 'admin' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-800">الدور</label>
+                    <select
+                      value={editAccountForm.role}
+                      onChange={(e) =>
+                        setEditAccountForm({
+                          ...editAccountForm,
+                          role: e.target.value as UserProfile['role'],
+                        })
+                      }
+                      className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm focus:border-teal-700 focus:outline-none"
+                    >
+                      <option value="rep">مندوب ميداني</option>
+                      <option value="supervisor">مشرف المندوبين</option>
+                      <option value="accountant">محاسب</option>
+                    </select>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-800">المحافظة</label>
+                  <select
+                    value={editAccountForm.governorate}
+                    onChange={(e) =>
+                      setEditAccountForm({ ...editAccountForm, governorate: e.target.value })
+                    }
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm focus:border-teal-700 focus:outline-none"
+                  >
+                    {SYRIAN_GOVERNORATES.map((g) => (
+                      <option key={g} value={g}>
+                        {g}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-800">المنطقة / القسم</label>
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={editAccountForm.territory}
+                    onChange={(e) =>
+                      setEditAccountForm({ ...editAccountForm, territory: e.target.value })
+                    }
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 px-3 text-sm focus:border-teal-700 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-800">الهاتف</label>
+                  <input
+                    type="tel"
+                    maxLength={30}
+                    value={editAccountForm.phone}
+                    onChange={(e) =>
+                      setEditAccountForm({ ...editAccountForm, phone: e.target.value })
+                    }
+                    dir="ltr"
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 px-3 text-right text-sm focus:border-teal-700 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-800">
+                    البريد الإلكتروني
+                  </label>
+                  <input
+                    type="email"
+                    maxLength={150}
+                    value={editAccountForm.email}
+                    onChange={(e) =>
+                      setEditAccountForm({ ...editAccountForm, email: e.target.value })
+                    }
+                    dir="ltr"
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 px-3 text-right text-sm focus:border-teal-700 focus:outline-none"
+                  />
+                </div>
+
+                {editingAccount.role !== 'admin' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-800">الحالة</label>
+                    <select
+                      value={editAccountForm.status}
+                      onChange={(e) =>
+                        setEditAccountForm({
+                          ...editAccountForm,
+                          status: e.target.value as UserProfile['status'],
+                        })
+                      }
+                      className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm focus:border-teal-700 focus:outline-none"
+                    >
+                      <option value="active">مفعّل</option>
+                      <option value="pending">بانتظار الموافقة</option>
+                      <option value="suspended">موقوف مؤقتاً</option>
+                      <option value="rejected">مرفوض</option>
+                    </select>
+                  </div>
+                )}
+
+                {editAccountForm.role === 'rep' && (
+                  <>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-800">
+                        المشرف المسؤول
+                      </label>
+                      <select
+                        value={editAccountForm.supervisorId}
+                        onChange={(e) =>
+                          setEditAccountForm({ ...editAccountForm, supervisorId: e.target.value })
+                        }
+                        className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm focus:border-teal-700 focus:outline-none"
+                      >
+                        <option value="">غير مربوط بمشرف</option>
+                        {activeSupervisors.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.fullName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-800">
+                        المحاسب المشرف
+                      </label>
+                      <select
+                        value={editAccountForm.accountantId}
+                        onChange={(e) =>
+                          setEditAccountForm({ ...editAccountForm, accountantId: e.target.value })
+                        }
+                        className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm focus:border-teal-700 focus:outline-none"
+                      >
+                        <option value="">غير مربوط بمحاسب</option>
+                        {activeAccountants.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.fullName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )}
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-800">
+                    تعيين كلمة مرور جديدة (اتركه فارغاً للإبقاء على الحالية)
+                  </label>
+                  <input
+                    type="text"
+                    minLength={6}
+                    maxLength={128}
+                    value={editAccountForm.newPassword}
+                    onChange={(e) =>
+                      setEditAccountForm({ ...editAccountForm, newPassword: e.target.value })
+                    }
+                    placeholder="٦ أحرف على الأقل"
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 px-3 text-sm focus:border-teal-700 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {accountModalError && (
+                <p className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+                  {accountModalError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingAccount(null)}
+                  className="min-h-[40px] rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingAccount}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-teal-700 px-5 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60"
+                >
+                  {savingAccount && <Loader2 className="h-4 w-4 animate-spin" />}
+                  <span>{savingAccount ? 'جاري الحفظ...' : 'حفظ التعديلات'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       <JourneyDetailDrawer
         journey={selectedJourney}

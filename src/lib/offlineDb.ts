@@ -143,6 +143,34 @@ export async function cacheSyncedClients(clients: ClientRecord[]): Promise<void>
   }
 }
 
+export async function updateCachedClient(client: ClientRecord): Promise<void> {
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_CLIENTS_CACHE, 'readwrite');
+      tx.objectStore(STORE_CLIENTS_CACHE).put(client);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Non-fatal cache error
+  }
+}
+
+export async function deleteCachedClient(clientId: string): Promise<void> {
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_CLIENTS_CACHE, 'readwrite');
+      tx.objectStore(STORE_CLIENTS_CACHE).delete(clientId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Non-fatal cache error
+  }
+}
+
 export async function getCachedSyncedClients(repId?: string): Promise<ClientRecord[]> {
   try {
     const db = await openOfflineDb();

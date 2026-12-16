@@ -5,7 +5,6 @@ import {
   ChevronDown,
   ChevronLeft,
   Clock,
-  Download,
   ExternalLink,
   Eye,
   FileSpreadsheet,
@@ -23,7 +22,6 @@ import { fetchClients, fetchSupervisorTeam } from '../lib/api';
 import {
   exportClientsToCsv,
   exportJourneysToCsv,
-  exportJourneysToJson,
   fetchJourneys,
 } from '../lib/syncService';
 import { JourneyDetailDrawer } from './JourneyDetailDrawer';
@@ -508,10 +506,12 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
     );
   };
 
-  const renderJourneyRowCard = (j: JourneyReport, showRepName = true) => (
+  const renderJourneyRowCard = (j: JourneyReport, showRepName = true, idx = 0) => (
     <div
       key={j.id}
-      className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 transition-colors hover:bg-slate-50"
+      className={`flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 transition-colors hover:bg-teal-50/40 ${
+        idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'
+      }`}
     >
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -525,6 +525,11 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
             <span className="text-sm font-bold text-slate-900">{j.repName}</span>
           )}
           {renderJourneyStatusBadge(j.reviewStatus)}
+          {j.editApprovalStatus === 'requested' && (
+            <span className="rounded-lg border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+              طلب تعديل معلق
+            </span>
+          )}
           <span className="font-mono-tabular text-xs text-slate-500">
             {new Date(j.startedAtIso || j.createdAt).toLocaleTimeString('ar-SY', {
               hour: '2-digit',
@@ -626,26 +631,15 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
                   <span>تصدير قائمة العملاء CSV</span>
                 </button>
               ) : (
-                <>
-                  <button
-                    type="button"
-                    disabled={filteredJourneys.length === 0}
-                    onClick={() => exportJourneysToCsv(filteredJourneys)}
-                    className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
-                  >
-                    <FileSpreadsheet className="h-4 w-4" />
-                    <span>تصدير الرحلات CSV</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={filteredJourneys.length === 0}
-                    onClick={() => exportJourneysToJson(filteredJourneys)}
-                    className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-                  >
-                    <Download className="h-4 w-4" />
-                    <span>تصدير JSON</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  disabled={filteredJourneys.length === 0}
+                  onClick={() => exportJourneysToCsv(filteredJourneys)}
+                  className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <FileSpreadsheet className="h-4 w-4" />
+                  <span>تصدير الرحلات CSV</span>
+                </button>
               )}
             </div>
           </div>
@@ -955,12 +949,12 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
                   </p>
                 ) : (
                   <div className="divide-y divide-slate-100">
-                    {kpiTabJourneys.map((j) => (
-                      <div key={j.id} className="space-y-1">
+                    {kpiTabJourneys.map((j, idx) => (
+                      <div key={j.id} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'}>
                         <div className="px-5 pt-2.5 text-[11px] font-medium text-slate-500">
                           {formatArabicDateLabel((j.startedAtIso || j.createdAt).slice(0, 10))}
                         </div>
-                        {renderJourneyRowCard(j, true)}
+                        {renderJourneyRowCard(j, true, idx)}
                       </div>
                     ))}
                   </div>
@@ -1096,8 +1090,10 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
                                 </button>
 
                                 {isRepOpen && (
-                                  <div className="divide-y divide-slate-100 border-t border-slate-100 bg-slate-50/40 pr-4">
-                                    {repGroup.journeys.map((j) => renderJourneyRowCard(j, false))}
+                                  <div className="divide-y divide-slate-100 border-t border-slate-100 pr-4">
+                                    {repGroup.journeys.map((j, idx) =>
+                                      renderJourneyRowCard(j, false, idx)
+                                    )}
                                   </div>
                                 )}
                               </div>
@@ -1325,8 +1321,11 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100">
-                              {grp.clients.map((c) => (
-                                <tr key={c.id} className="hover:bg-slate-50">
+                              {grp.clients.map((c, cIdx) => (
+                                <tr
+                                  key={c.id}
+                                  className={`${cIdx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'} hover:bg-teal-50/40`}
+                                >
                                   <td
                                     className="px-4 py-3 font-mono-tabular text-xs font-semibold text-slate-700"
                                     dir="ltr"
@@ -1445,10 +1444,12 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
                     لم يتم التقاط إحداثيات GPS في رحلات فريقك بعد.
                   </p>
                 ) : (
-                  latestGpsCheckpoints.map((pt) => (
+                  latestGpsCheckpoints.map((pt, idx) => (
                     <div
                       key={pt.id}
-                      className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
+                      className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 ${
+                        idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'
+                      }`}
                     >
                       <div>
                         <div className="flex items-center gap-2">
@@ -1504,13 +1505,15 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
                 </p>
               ) : (
                 <div className="divide-y divide-slate-100">
-                  {repsList.map((member) => {
+                  {repsList.map((member, idx) => {
                     const memberJourneys = journeys.filter((j) => j.repId === member.uid).length;
                     const memberClients = clients.filter((c) => c.repId === member.uid).length;
                     return (
                       <div
                         key={member.uid}
-                        className="flex flex-wrap items-center justify-between gap-4 p-4 sm:px-6"
+                        className={`flex flex-wrap items-center justify-between gap-4 p-4 sm:px-6 ${
+                          idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/80'
+                        }`}
                       >
                         <div>
                           <p className="text-sm font-bold text-slate-900">{member.fullName}</p>

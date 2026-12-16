@@ -104,6 +104,37 @@ export async function deleteSyncedJourney(journeyId: string): Promise<void> {
   });
 }
 
+export async function requestJourneyEdit(journeyId: string, reason: string): Promise<void> {
+  await apiFetch(`/api/journeys/${encodeURIComponent(journeyId)}/edit-request`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+}
+
+export async function respondJourneyEditRequest(
+  journeyId: string,
+  decision: 'approved' | 'rejected',
+  note: string
+): Promise<void> {
+  await apiFetch(`/api/journeys/${encodeURIComponent(journeyId)}/edit-request`, {
+    method: 'PATCH',
+    body: JSON.stringify({ decision, note }),
+  });
+}
+
+export async function updateSyncedJourneyDetails(
+  journeyId: string,
+  payload: {
+    governorate: string;
+    events: JourneyEventSummary[];
+  }
+): Promise<void> {
+  await apiFetch(`/api/journeys/${encodeURIComponent(journeyId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function syncSingleOutboxClient(client: LocalOutboxClient): Promise<boolean> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return false;
@@ -599,24 +630,6 @@ export function exportJourneysToCsv(
   URL.revokeObjectURL(url);
 }
 
-export function exportJourneysToJson(
-  journeys: JourneyReport[],
-  filenamePrefix = 'akbaytara_journeys'
-): void {
-  const blob = new Blob([JSON.stringify(journeys, null, 2)], {
-    type: 'application/json;charset=utf-8;',
-  });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  const dateTag = new Date().toISOString().slice(0, 10);
-  link.href = url;
-  link.download = `${filenamePrefix}_${dateTag}.json`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
-}
-
 export function exportReportsToCsv(
   reports: VisitReport[],
   filenamePrefix = 'akbaytara_reports'
@@ -761,24 +774,6 @@ export function exportClientsToCsv(
   const dateTag = new Date().toISOString().slice(0, 10);
   link.href = url;
   link.download = `${filenamePrefix}_${dateTag}.csv`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
-}
-
-export function exportReportsToJson(
-  reports: VisitReport[],
-  filenamePrefix = 'akbaytara_reports'
-): void {
-  const blob = new Blob([JSON.stringify(reports, null, 2)], {
-    type: 'application/json;charset=utf-8;',
-  });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  const dateTag = new Date().toISOString().slice(0, 10);
-  link.href = url;
-  link.download = `${filenamePrefix}_${dateTag}.json`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

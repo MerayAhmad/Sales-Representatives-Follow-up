@@ -234,6 +234,8 @@ export interface JourneyEventSummary {
   videoMedia: JourneyMediaRef | null;
 }
 
+export type JourneyEditApprovalStatus = 'none' | 'requested' | 'approved' | 'rejected';
+
 export interface JourneyReport {
   id: string;
   tripCode: string;
@@ -260,6 +262,12 @@ export interface JourneyReport {
   supervisorNotes: string;
   reviewedBy: string;
   reviewedAtIso: string;
+  editApprovalStatus?: JourneyEditApprovalStatus;
+  editRequestNote?: string;
+  editRequestedAtIso?: string;
+  editApprovedBy?: string;
+  editApprovedAtIso?: string;
+  editApprovalNote?: string;
   isLegacyReport?: boolean;
   createdAt: string;
   updatedAt: string;

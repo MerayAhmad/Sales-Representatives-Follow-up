@@ -43,7 +43,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
     if (open) {
       loadList();
     }
-  }, [open]);
+  }, [open, unreadCount]);
 
   const handleMarkAllRead = async () => {
     if (!isOnline) return;
@@ -118,43 +118,39 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
               ) : items.length === 0 ? (
                 <p className="p-6 text-center text-xs text-slate-500">لا توجد إشعارات حالياً.</p>
               ) : (
-                items.map((n) => {
+                items.map((n, idx) => {
                   const hasReport = Boolean(n.report_id && onOpenReport);
-                  const rowClass = `w-full p-3.5 text-right transition-colors ${
-                    n.is_read === 0 ? 'bg-teal-50/40' : 'bg-white'
-                  } ${hasReport ? 'cursor-pointer hover:bg-teal-50/80' : ''}`;
+                  const baseZebra =
+                    n.is_read === 0
+                      ? 'bg-teal-50/50'
+                      : idx % 2 === 0
+                      ? 'bg-white'
+                      : 'bg-slate-50/75';
+                  const rowClass = `block w-full p-3.5 text-right transition-colors ${baseZebra} cursor-pointer hover:bg-teal-50/80`;
 
-                  if (hasReport) {
-                    return (
-                      <button
-                        key={n.id}
-                        type="button"
-                        onClick={() => handleNotificationClick(n)}
-                        className={`block ${rowClass}`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <p className="text-xs font-bold text-slate-900">{n.title}</p>
+                  return (
+                    <button
+                      key={n.id}
+                      type="button"
+                      onClick={() => handleNotificationClick(n)}
+                      className={rowClass}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-xs font-bold text-slate-900">{n.title}</p>
+                        {hasReport ? (
                           <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-teal-700 shrink-0">
                             <span>فتح</span>
                             <ChevronLeft className="h-3.5 w-3.5" />
                           </span>
-                        </div>
-                        <p className="mt-1 text-xs leading-relaxed text-slate-600">{n.body}</p>
-                        <p className="mt-1.5 font-mono-tabular text-[11px] text-slate-400">
-                          {new Date(n.created_at).toLocaleString('ar-SY')}
-                        </p>
-                      </button>
-                    );
-                  }
-
-                  return (
-                    <div key={n.id} className={rowClass}>
-                      <p className="text-xs font-bold text-slate-900">{n.title}</p>
+                        ) : n.is_read === 0 ? (
+                          <span className="h-2 w-2 rounded-full bg-teal-600 mt-1 shrink-0" />
+                        ) : null}
+                      </div>
                       <p className="mt-1 text-xs leading-relaxed text-slate-600">{n.body}</p>
                       <p className="mt-1.5 font-mono-tabular text-[11px] text-slate-400">
                         {new Date(n.created_at).toLocaleString('ar-SY')}
                       </p>
-                    </div>
+                    </button>
                   );
                 })
               )}

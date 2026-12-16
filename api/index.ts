@@ -133,6 +133,12 @@ interface JourneyDoc {
   supervisorNotes: string;
   reviewedBy: string;
   reviewedAtIso: string;
+  editApprovalStatus?: 'none' | 'requested' | 'approved' | 'rejected';
+  editRequestNote?: string;
+  editRequestedAtIso?: string;
+  editApprovedBy?: string;
+  editApprovedAtIso?: string;
+  editApprovalNote?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -982,6 +988,106 @@ app.get(
   })
 );
 
+app.patch(
+  '/api/auth/me',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const db = getDb();
+    const me = req.authUser!;
+    const fullName =
+      typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : me.fullName;
+    const username =
+      req.body?.username !== undefined ? normalizeUsername(req.body.username) : me.username;
+    const phone =
+      typeof req.body?.phone === 'string' ? req.body.phone.trim().slice(0, 30) : me.phone;
+    const email =
+      typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 150) : me.email;
+    const governorate =
+      typeof req.body?.governorate === 'string' && req.body.governorate.trim()
+        ? req.body.governorate.trim().slice(0, 40)
+        : me.governorate;
+    const territory =
+      typeof req.body?.territory === 'string'
+        ? req.body.territory.trim().slice(0, 100)
+        : me.territory;
+
+    if (fullName.length < 2 || fullName.length > 100) {
+      res.status(400).json({ error: 'يرجى إدخال الاسم الكامل (حرفان على الأقل).' });
+      return;
+    }
+    if (!isValidUsername(username)) {
+      res.status(400).json({
+        error: 'اسم المستخدم يجب أن يكون بين ٣ و٤٠ حرفاً بدون مسافات.',
+      });
+      return;
+    }
+
+    if (username !== me.username) {
+      const dupSnap = await db.collection('users').where('username', '==', username).get();
+      const dupOther = dupSnap.docs.find((d) => d.id !== me.id);
+      if (dupOther) {
+        res.status(409).json({ error: 'اسم المستخدم مستخدم من قبل حساب آخر.' });
+        return;
+      }
+    }
+
+    let nextPasswordHash = me.passwordHash;
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+
+    if (newPassword) {
+      if (newPassword.length < 6 || newPassword.length > 128) {
+        res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون ٦ أحرف على الأقل.' });
+        return;
+      }
+      if (!currentPassword || !verifyPassword(currentPassword, me.passwordHash)) {
+        res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة.' });
+        return;
+      }
+      nextPasswordHash = hashPassword(newPassword);
+    }
+
+    const now = new Date().toISOString();
+    const updatedFields = {
+      fullName,
+      username,
+      passwordHash: nextPasswordHash,
+      phone,
+      email,
+      governorate,
+      territory,
+      updatedAt: now,
+    };
+
+    await db.collection('users').doc(me.id).update(updatedFields);
+
+    if (fullName !== me.fullName && me.role === 'rep') {
+      const [cSnap, jSnap, rSnap] = await Promise.all([
+        db.collection('clients').where('repId', '==', me.id).get(),
+        db.collection('journeys').where('repId', '==', me.id).get(),
+        db.collection('visit_reports').where('repId', '==', me.id).get(),
+      ]);
+      const docsToSync = [...cSnap.docs, ...jSnap.docs, ...rSnap.docs];
+      let b = db.batch();
+      let ops = 0;
+      for (const d of docsToSync) {
+        b.update(d.ref, { repName: fullName, updatedAt: now });
+        ops += 1;
+        if (ops >= 400) {
+          await b.commit();
+          b = db.batch();
+          ops = 0;
+        }
+      }
+      if (ops > 0) await b.commit();
+    }
+
+    const updatedUser: UserDoc = { ...me, ...updatedFields };
+    res.json({ user: await hydrateUser(db, updatedUser) });
+  })
+);
+
 app.get(
   '/api/notifications',
   requireAuth,
@@ -1256,6 +1362,38 @@ app.patch(
         : target.fullName || 'مستخدم';
     const nextPhone =
       typeof req.body?.phone === 'string' ? req.body.phone.trim().slice(0, 30) : target.phone || '';
+    const nextEmail =
+      typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 150) : target.email || '';
+
+    const nextUsername =
+      req.body?.username !== undefined ? normalizeUsername(req.body.username) : target.username;
+    if (!isValidUsername(nextUsername)) {
+      res.status(400).json({
+        error: 'اسم المستخدم يجب أن يكون بين ٣ و٤٠ حرفاً بدون مسافات.',
+      });
+      return;
+    }
+    if (nextUsername !== target.username) {
+      const dupSnap = await db.collection('users').where('username', '==', nextUsername).get();
+      const dupOther = dupSnap.docs.find((d) => d.id !== target.id);
+      if (dupOther) {
+        res.status(409).json({ error: 'اسم المستخدم مستخدم من قبل حساب آخر.' });
+        return;
+      }
+    }
+
+    let nextPasswordHash = target.passwordHash;
+    const rawNewPassword =
+      typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    let passwordWasReset = false;
+    if (rawNewPassword) {
+      if (rawNewPassword.length < 6 || rawNewPassword.length > 128) {
+        res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون ٦ أحرف على الأقل.' });
+        return;
+      }
+      nextPasswordHash = hashPassword(rawNewPassword);
+      passwordWasReset = true;
+    }
 
     let nextSupervisorId: string | null = target.supervisorId || null;
     let assignedSupName = '';
@@ -1304,9 +1442,11 @@ app.patch(
     const now = new Date().toISOString();
     const updates = {
       id: target.id,
-      username: target.username,
+      username: nextUsername,
+      passwordHash: nextPasswordHash,
       fullName: nextFullName,
       phone: nextPhone,
+      email: nextEmail,
       governorate: nextGov,
       territory: nextTerritory,
       role: nextRole,
@@ -1318,10 +1458,11 @@ app.patch(
 
     await targetRef.update(updates);
 
-    // If rep's supervisor or accountant changed, sync across their reports, journeys, and clients
+    // If rep's supervisor, accountant, or fullName changed, sync across their reports, journeys, and clients
     const supChanged = nextRole === 'rep' && nextSupervisorId !== (target.supervisorId || null);
     const accChanged = nextRole === 'rep' && nextAccountantId !== (target.accountantId || null);
-    if (supChanged || accChanged) {
+    const nameChanged = nextRole === 'rep' && nextFullName !== target.fullName;
+    if (supChanged || accChanged || nameChanged) {
       const [repReportsSnap, repJourneysSnap, repClientsSnap] = await Promise.all([
         db.collection('visit_reports').where('repId', '==', target.id).get(),
         db.collection('journeys').where('repId', '==', target.id).get(),
@@ -1338,6 +1479,9 @@ app.patch(
         }
         if (accChanged && (docItem.data()?.accountantId || null) !== nextAccountantId) {
           patch.accountantId = nextAccountantId;
+        }
+        if (nameChanged) {
+          patch.repName = nextFullName;
         }
         if (Object.keys(patch).length > 0) {
           patch.updatedAt = now;
@@ -1361,6 +1505,7 @@ app.patch(
       if (!unlinkedSnap.empty) {
         const updatedRepDoc: UserDoc = {
           ...target,
+          username: nextUsername,
           fullName: nextFullName,
           role: nextRole,
           status: nextStatus,
@@ -1442,10 +1587,95 @@ app.patch(
           'accountant_assigned'
         );
       }
+      if (
+        (nextUsername !== target.username || passwordWasReset || nameChanged) &&
+        target.id !== req.authUser!.id
+      ) {
+        await addNotification(
+          db,
+          target.id,
+          'تم تحديث بيانات حسابك',
+          `قام مدير النظام بتحديث معلومات حسابك${nextUsername !== target.username ? ` (اسم المستخدم: @${nextUsername})` : ''}${passwordWasReset ? ' وتعيين كلمة مرور جديدة' : ''}.`,
+          'account_updated'
+        );
+      }
     }
 
     const updatedUser: UserDoc = { ...target, ...updates };
     res.json({ user: await hydrateUser(db, updatedUser) });
+  })
+);
+
+app.delete(
+  '/api/admin/users/:id',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const db = getDb();
+    const targetId = String(req.params.id || '').trim();
+    if (!targetId || targetId === req.authUser!.id) {
+      res.status(400).json({ error: 'لا يمكن حذف حسابك الإداري الحالي.' });
+      return;
+    }
+
+    const targetRef = db.collection('users').doc(targetId);
+    const targetSnap = await targetRef.get();
+    if (!targetSnap.exists) {
+      res.status(404).json({ error: 'الحساب غير موجود.' });
+      return;
+    }
+    const target = normalizeUserDoc(targetSnap.id, targetSnap.data() as Record<string, unknown>);
+    if (target.role === 'admin') {
+      res.status(403).json({ error: 'لا يمكن حذف حساب مدير النظام.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const [ntfSnap, supReps, accReps, supClients, accClients, repClients, supJourneys, accJourneys, supReports, accReports] =
+      await Promise.all([
+        db.collection('notifications').where('user_id', '==', targetId).get(),
+        db.collection('users').where('supervisorId', '==', targetId).get(),
+        db.collection('users').where('accountantId', '==', targetId).get(),
+        db.collection('clients').where('supervisorId', '==', targetId).get(),
+        db.collection('clients').where('accountantId', '==', targetId).get(),
+        db.collection('clients').where('repId', '==', targetId).get(),
+        db.collection('journeys').where('supervisorId', '==', targetId).get(),
+        db.collection('journeys').where('accountantId', '==', targetId).get(),
+        db.collection('visit_reports').where('supervisorId', '==', targetId).get(),
+        db.collection('visit_reports').where('accountantId', '==', targetId).get(),
+      ]);
+
+    let batch = db.batch();
+    let ops = 0;
+    const commitIfFull = async () => {
+      ops += 1;
+      if (ops >= 400) {
+        await batch.commit();
+        batch = db.batch();
+        ops = 0;
+      }
+    };
+
+    for (const d of ntfSnap.docs) {
+      batch.delete(d.ref);
+      await commitIfFull();
+    }
+    for (const d of [...supReps.docs, ...supClients.docs, ...supJourneys.docs, ...supReports.docs]) {
+      batch.update(d.ref, { supervisorId: null, updatedAt: now });
+      await commitIfFull();
+    }
+    for (const d of [...accReps.docs, ...accClients.docs, ...accJourneys.docs, ...accReports.docs]) {
+      batch.update(d.ref, { accountantId: null, updatedAt: now });
+      await commitIfFull();
+    }
+    for (const d of repClients.docs) {
+      batch.update(d.ref, { repId: '', updatedAt: now });
+      await commitIfFull();
+    }
+    batch.delete(targetRef);
+    await batch.commit();
+
+    res.json({ ok: true });
   })
 );
 
@@ -1668,6 +1898,122 @@ app.post(
 
     await clientRef.set(clientDoc);
     res.status(201).json({ ok: true, client: clientDoc });
+  })
+);
+
+app.patch(
+  '/api/clients/:id',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const clientId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const clientRef = db.collection('clients').doc(clientId);
+    const snap = await clientRef.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'العميل غير موجود.' });
+      return;
+    }
+    const existingData = snap.data() as Record<string, unknown>;
+    if (me.role !== 'admin' && String(existingData.repId || '') !== me.id) {
+      res.status(403).json({ error: 'لا تملك صلاحية تعديل بيانات هذا العميل.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const clientName =
+      typeof body.clientName === 'string'
+        ? body.clientName.trim().slice(0, 120)
+        : String(existingData.clientName || '');
+    if (clientName.length < 2) {
+      res.status(400).json({ error: 'اسم العميل يجب أن يكون حرفين على الأقل.' });
+      return;
+    }
+
+    const validTypes = ['doctor', 'breeder', 'pharmacy', 'other'] as const;
+    const clientType = validTypes.includes(body.clientType)
+      ? (body.clientType as 'doctor' | 'breeder' | 'pharmacy' | 'other')
+      : ((existingData.clientType as 'doctor' | 'breeder' | 'pharmacy' | 'other') || 'pharmacy');
+    const clientTypeCustom =
+      clientType === 'other'
+        ? typeof body.clientTypeCustom === 'string'
+          ? body.clientTypeCustom.trim().slice(0, 60)
+          : String(existingData.clientTypeCustom || '')
+        : '';
+    const accountCode =
+      typeof body.accountCode === 'string'
+        ? body.accountCode.trim().slice(0, 60)
+        : String(existingData.accountCode || '');
+    const clientPhone =
+      typeof body.clientPhone === 'string'
+        ? body.clientPhone.trim().slice(0, 30)
+        : String(existingData.clientPhone || '');
+    const governorate =
+      typeof body.governorate === 'string'
+        ? body.governorate.trim().slice(0, 40)
+        : String(existingData.governorate || '');
+    const area =
+      typeof body.area === 'string'
+        ? body.area.trim().slice(0, 140)
+        : String(existingData.area || '');
+    const debtBalanceUsd =
+      body.debtBalanceUsd !== undefined && Number.isFinite(Number(body.debtBalanceUsd))
+        ? Math.round(Number(body.debtBalanceUsd) * 100) / 100
+        : Number(existingData.debtBalanceUsd) || 0;
+
+    const now = new Date().toISOString();
+    const updates = {
+      accountCode,
+      clientName,
+      clientType,
+      clientTypeCustom,
+      clientPhone,
+      governorate,
+      area,
+      debtBalanceUsd,
+      updatedAt: now,
+    };
+
+    await clientRef.update(updates);
+    const updatedSnap = await clientRef.get();
+    const staffNameMap = new Map<string, string>();
+    const sId = typeof existingData.supervisorId === 'string' ? existingData.supervisorId : '';
+    const aId = typeof existingData.accountantId === 'string' ? existingData.accountantId : '';
+    if (sId) await resolveUserName(db, sId, staffNameMap);
+    if (aId) await resolveUserName(db, aId, staffNameMap);
+
+    res.json({
+      ok: true,
+      client: mapClientDoc(updatedSnap.data() as Record<string, unknown>, clientId, staffNameMap),
+    });
+  })
+);
+
+app.delete(
+  '/api/clients/:id',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const clientId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const clientRef = db.collection('clients').doc(clientId);
+    const snap = await clientRef.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'العميل غير موجود.' });
+      return;
+    }
+    const existingData = snap.data() as Record<string, unknown>;
+    if (me.role !== 'admin' && String(existingData.repId || '') !== me.id) {
+      res.status(403).json({ error: 'لا تملك صلاحية حذف هذا العميل.' });
+      return;
+    }
+
+    await clientRef.delete();
+    res.json({ ok: true });
   })
 );
 
@@ -2408,21 +2754,184 @@ function extractExcelCellText(cell: ExcelJS.Cell): string {
   return String(val).trim();
 }
 
+const ARABIC_TO_LATIN_MAP: Record<string, string> = {
+  ا: 'a',
+  أ: 'a',
+  إ: 'a',
+  آ: 'a',
+  ب: 'b',
+  ت: 't',
+  ة: 't',
+  ث: 'th',
+  ج: 'j',
+  ح: 'h',
+  خ: 'kh',
+  د: 'd',
+  ذ: 'dh',
+  ر: 'r',
+  ز: 'z',
+  س: 's',
+  ش: 'sh',
+  ص: 's',
+  ض: 'd',
+  ط: 't',
+  ظ: 'z',
+  ع: 'a',
+  غ: 'gh',
+  ف: 'f',
+  ق: 'q',
+  ك: 'k',
+  ل: 'l',
+  م: 'm',
+  ن: 'n',
+  ه: 'h',
+  و: 'w',
+  ؤ: 'w',
+  ي: 'y',
+  ى: 'y',
+  ئ: 'y',
+  ء: '',
+};
+
+function isMeaningfulStaffCell(rawText: string): boolean {
+  const norm = normalizeArabicLookup(rawText);
+  if (!norm) return false;
+  const cleaned = stripErpStaffDecorations(rawText)
+    .replace(/[^a-z\u0621-\u064a\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const lettersOnly = cleaned.replace(/\s+/g, '');
+  if (lettersOnly.length < 2) return false;
+  const ignoredWords = new Set([
+    'لا يوجد',
+    'لايوجد',
+    'بدون',
+    'غير محدد',
+    'غيرمعروف',
+    'فارغ',
+    'مفرق',
+    'عام',
+    'none',
+    'null',
+    'na',
+    'n/a',
+  ]);
+  if (ignoredWords.has(cleaned)) return false;
+  return true;
+}
+
+function cleanExcelStaffDisplayName(rawText: string): string {
+  const stripped = toAsciiDigits(String(rawText || '')).trim();
+  if (!stripped) return '';
+  // Remove leading ERP digits and separators e.g. "139-د. شادي حمود - طرطوس"
+  let name = stripped.replace(/^\d+\s*[-_/:.\\]+\s*/g, '').trim();
+  const parts = name
+    .split(/[-/]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && !GOV_SUFFIX_WORDS.has(normalizeArabicLookup(p)));
+  const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
+  return (joined.length >= 2 ? joined : name).slice(0, 100);
+}
+
+function buildUniqueExcelUsername(
+  displayName: string,
+  rolePrefix: 'rep' | 'sup' | 'acc',
+  usedUsernames: Set<string>
+): string {
+  const normalized = toAsciiDigits(displayName)
+    .trim()
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '');
+  let latin = '';
+  for (const ch of normalized) {
+    if (ARABIC_TO_LATIN_MAP[ch] !== undefined) {
+      latin += ARABIC_TO_LATIN_MAP[ch];
+    } else if (/[a-z0-9]/.test(ch)) {
+      latin += ch;
+    } else if (/[\s._-]/.test(ch)) {
+      latin += '_';
+    }
+  }
+  latin = latin.replace(/_+/g, '_').replace(/^_+|_+$/g, '').slice(0, 20);
+  const base = latin.length >= 3 ? `${rolePrefix}_${latin}`.slice(0, 26) : `${rolePrefix}_user`;
+  let candidate = base;
+  let counter = 1;
+  while (usedUsernames.has(candidate)) {
+    counter += 1;
+    candidate = `${base.slice(0, 24)}_${counter}`;
+  }
+  usedUsernames.add(candidate);
+  return candidate;
+}
+
+function generateReadableTempPassword(length = 10): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = crypto.randomBytes(length);
+  let result = '';
+  for (let i = 0; i < length; i++) {
+    result += alphabet[bytes[i] % alphabet.length];
+  }
+  return result;
+}
+
 function parseExcelDebtNumber(cell: ExcelJS.Cell): number {
   const rawVal = cell.value;
   if (typeof rawVal === 'number') {
     return Number.isFinite(rawVal) ? Math.round(rawVal * 100) / 100 : 0;
   }
-  if (rawVal && typeof rawVal === 'object' && 'result' in rawVal && typeof rawVal.result === 'number') {
+  if (
+    rawVal &&
+    typeof rawVal === 'object' &&
+    'result' in rawVal &&
+    typeof rawVal.result === 'number'
+  ) {
     return Number.isFinite(rawVal.result) ? Math.round(rawVal.result * 100) / 100 : 0;
   }
+
   let text = toAsciiDigits(extractExcelCellText(cell));
   if (!text) return 0;
+
+  text = text.replace(/\u00A0/g, ' ').trim();
   const isParenNegative = /^\(.*\)$/.test(text);
-  text = text.replace(/[(),$\susdUSDل.س]/g, '').replace(/٫/g, '.');
+  const hasTrailingMinus = /-$/.test(text);
+  if (isParenNegative) text = text.slice(1, -1).trim();
+  if (hasTrailingMinus) text = `-${text.slice(0, -1).trim()}`;
+
+  // Convert Arabic decimal/thousands marks before stripping currency symbols (never strip ASCII '.')
+  text = text.replace(/٫/g, '.').replace(/٬/g, ',');
+  text = text.replace(/(usd|syp|ل\.س|ل س|دولار|ليرة|[()$])/gi, '').replace(/\s+/g, '');
+
+  // Keep only digits, sign, comma, and dot
+  text = text.replace(/[^0-9.,+-]/g, '');
+  if (!text) return 0;
+
+  const hasComma = text.includes(',');
+  const hasDot = text.includes('.');
+  if (hasComma && hasDot) {
+    if (text.lastIndexOf('.') > text.lastIndexOf(',')) {
+      // Standard EN: 1,234.56
+      text = text.replace(/,/g, '');
+    } else {
+      // EU format: 1.234,56
+      text = text.replace(/\./g, '').replace(',', '.');
+    }
+  } else if (hasComma) {
+    // 1,234 or 1,234,567 vs decimal 125,50
+    if (/^[+-]?\d{1,3}(,\d{3})+$/.test(text)) {
+      text = text.replace(/,/g, '');
+    } else if ((text.match(/,/g) || []).length === 1 && /,\d{1,2}$/.test(text)) {
+      text = text.replace(',', '.');
+    } else {
+      text = text.replace(/,/g, '');
+    }
+  } else if ((text.match(/\./g) || []).length > 1) {
+    // Multiple dots as thousands separators (1.234.567)
+    text = text.replace(/\./g, '');
+  }
+
   const num = Number(text);
   if (!Number.isFinite(num)) return 0;
-  const signed = isParenNegative && num > 0 ? -num : num;
+  const signed = (isParenNegative || hasTrailingMinus) && num > 0 ? -num : num;
   return Math.round(signed * 100) / 100;
 }
 
@@ -2488,6 +2997,15 @@ app.post(
     const rawBase64 = typeof req.body?.base64 === 'string' ? req.body.base64.trim() : '';
     if (!rawBase64) {
       res.status(400).json({ error: 'يرجى إرفاق ملف إكسيل صالح (.xlsx).' });
+      return;
+    }
+
+    const rawDefaultPassword =
+      typeof req.body?.defaultPassword === 'string' ? req.body.defaultPassword.trim() : '';
+    if (rawDefaultPassword && rawDefaultPassword.length < 6) {
+      res.status(400).json({
+        error: 'كلمة المرور الافتراضية للحسابات الجديدة يجب أن لا تقل عن ٦ أحرف.',
+      });
       return;
     }
 
@@ -2582,40 +3100,40 @@ app.post(
     const users = usersSnap.docs.map((d) =>
       normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
     );
+    const usedUsernames = new Set<string>(
+      users.map((u) => (u.username || '').trim().toLowerCase()).filter(Boolean)
+    );
     const repsList = users.filter((u) => u.role === 'rep');
     const supsList = users.filter((u) => u.role === 'supervisor');
     const accsList = users.filter((u) => u.role === 'accountant');
 
-    const existingByCodeGlobal = new Map<string, { id: string; data: Record<string, unknown> }>();
-    const existingByCodeAndRep = new Map<string, { id: string; data: Record<string, unknown> }>();
-    const existingByNameAndRep = new Map<string, { id: string; data: Record<string, unknown> }>();
+    const now = new Date().toISOString();
+    const autoCreatedUsers: Array<{
+      id: string;
+      fullName: string;
+      username: string;
+      role: UserRole;
+      tempPassword: string;
+    }> = [];
+    const newUsersToSave: Array<{ ref: FirebaseFirestore.DocumentReference; data: UserDoc }> = [];
+    const userLinkUpdates = new Map<
+      string,
+      { supervisorId?: string | null; accountantId?: string | null }
+    >();
 
-    for (const cDoc of clientsSnap.docs) {
-      const cData = cDoc.data() as Record<string, unknown>;
-      const repScopeKey = String(cData.repId || '') || normalizeArabicLookup(cData.repName);
-      const code = normalizeArabicLookup(cData.accountCode);
-      const cname = normalizeArabicLookup(cData.clientName);
-      if (code) {
-        existingByCodeGlobal.set(code, { id: cDoc.id, data: cData });
-        if (repScopeKey) {
-          existingByCodeAndRep.set(`${repScopeKey}::${code}`, { id: cDoc.id, data: cData });
-        }
-      }
-      if (cname && repScopeKey) {
-        existingByNameAndRep.set(`${repScopeKey}::${cname}`, { id: cDoc.id, data: cData });
-      }
+    interface ParsedExcelRow {
+      rIdx: number;
+      accountCode: string;
+      clientName: string;
+      debtBalanceUsd: number;
+      repText: string;
+      supText: string;
+      accText: string;
     }
 
-    const now = new Date().toISOString();
-    let createdCount = 0;
-    let updatedCount = 0;
+    const parsedRows: ParsedExcelRow[] = [];
     let skippedCount = 0;
-    let unlinkedRepRowsCount = 0;
-    const unlinkedRepNamesSet = new Set<string>();
     const warnings: string[] = [];
-
-    let batch = db.batch();
-    let batchOps = 0;
 
     const totalRows = sheet.rowCount;
     for (let rIdx = headerRowIndex + 1; rIdx <= totalRows; rIdx++) {
@@ -2637,39 +3155,223 @@ app.post(
         continue;
       }
 
-      const repUser = smartMatchStaffUser(repText, repsList);
-      const supUser = smartMatchStaffUser(supText, supsList);
-      const accUser = smartMatchStaffUser(accText, accsList);
+      parsedRows.push({
+        rIdx,
+        accountCode,
+        clientName,
+        debtBalanceUsd: parseExcelDebtNumber(row.getCell(colDebt)),
+        repText,
+        supText,
+        accText,
+      });
+    }
+
+    const createAutoStaffUser = (
+      rawText: string,
+      role: 'rep' | 'supervisor' | 'accountant',
+      extraLinks?: { supervisorId?: string | null; accountantId?: string | null }
+    ): UserDoc => {
+      const displayName = cleanExcelStaffDisplayName(rawText) || rawText.trim().slice(0, 100);
+      const rolePrefix = role === 'supervisor' ? 'sup' : role === 'accountant' ? 'acc' : 'rep';
+      const username = buildUniqueExcelUsername(displayName, rolePrefix, usedUsernames);
+      const tempPassword = rawDefaultPassword || generateReadableTempPassword(10);
+      const newId = `${rolePrefix}_imp_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      const newUserDoc: UserDoc = {
+        id: newId,
+        username,
+        fullName: displayName,
+        phone: '',
+        email: '',
+        governorate: 'دمشق',
+        territory: '',
+        role,
+        status: 'active',
+        supervisorId: role === 'rep' ? extraLinks?.supervisorId ?? null : null,
+        accountantId: role === 'rep' ? extraLinks?.accountantId ?? null : null,
+        passwordHash: hashPassword(tempPassword),
+        createdAt: now,
+        updatedAt: now,
+      };
+      newUsersToSave.push({ ref: db.collection('users').doc(newId), data: newUserDoc });
+      autoCreatedUsers.push({
+        id: newId,
+        fullName: displayName,
+        username,
+        role,
+        tempPassword,
+      });
+      return newUserDoc;
+    };
+
+    // Pass 1: Auto-create missing supervisors and accountants so reps can link cleanly
+    for (const pRow of parsedRows) {
+      if (isMeaningfulStaffCell(pRow.supText) && !smartMatchStaffUser(pRow.supText, supsList)) {
+        const createdSup = createAutoStaffUser(pRow.supText, 'supervisor');
+        supsList.push(createdSup);
+      }
+      if (isMeaningfulStaffCell(pRow.accText) && !smartMatchStaffUser(pRow.accText, accsList)) {
+        const createdAcc = createAutoStaffUser(pRow.accText, 'accountant');
+        accsList.push(createdAcc);
+      }
+    }
+
+    // Pass 2: Auto-create missing reps & link reps to Excel supervisor/accountant
+    for (const pRow of parsedRows) {
+      const supUser = isMeaningfulStaffCell(pRow.supText)
+        ? smartMatchStaffUser(pRow.supText, supsList)
+        : undefined;
+      const accUser = isMeaningfulStaffCell(pRow.accText)
+        ? smartMatchStaffUser(pRow.accText, accsList)
+        : undefined;
+
+      if (isMeaningfulStaffCell(pRow.repText)) {
+        let repUser = smartMatchStaffUser(pRow.repText, repsList);
+        if (!repUser) {
+          repUser = createAutoStaffUser(pRow.repText, 'rep', {
+            supervisorId: supUser?.id || null,
+            accountantId: accUser?.id || null,
+          });
+          repsList.push(repUser);
+        } else {
+          const patch: { supervisorId?: string | null; accountantId?: string | null } = {};
+          if (supUser && repUser.supervisorId !== supUser.id) {
+            patch.supervisorId = supUser.id;
+            repUser.supervisorId = supUser.id;
+          }
+          if (accUser && repUser.accountantId !== accUser.id) {
+            patch.accountantId = accUser.id;
+            repUser.accountantId = accUser.id;
+          }
+          if (Object.keys(patch).length > 0) {
+            const existingPatch = userLinkUpdates.get(repUser.id) || {};
+            userLinkUpdates.set(repUser.id, { ...existingPatch, ...patch });
+          }
+        }
+      }
+    }
+
+    // Persist any newly created users or rep hierarchy updates first
+    if (newUsersToSave.length > 0 || userLinkUpdates.size > 0) {
+      let uBatch = db.batch();
+      let uOps = 0;
+      for (const nu of newUsersToSave) {
+        uBatch.set(nu.ref, nu.data);
+        uOps += 1;
+        if (uOps >= 400) {
+          await uBatch.commit();
+          uBatch = db.batch();
+          uOps = 0;
+        }
+      }
+      for (const [uid, linkPatch] of userLinkUpdates.entries()) {
+        uBatch.update(db.collection('users').doc(uid), {
+          ...linkPatch,
+          updatedAt: now,
+        });
+        uOps += 1;
+        if (uOps >= 400) {
+          await uBatch.commit();
+          uBatch = db.batch();
+          uOps = 0;
+        }
+      }
+      if (uOps > 0) {
+        await uBatch.commit();
+      }
+    }
+
+    // Build client deduplication indexes
+    type ClientIndexEntry = { id: string; data: Record<string, unknown> };
+    const existingByCodeAndRep = new Map<string, ClientIndexEntry>();
+    const existingByCodeAndName = new Map<string, ClientIndexEntry>();
+    const existingByCodeBuckets = new Map<string, ClientIndexEntry[]>();
+    const existingByNameAndRep = new Map<string, ClientIndexEntry>();
+    const existingByNameBuckets = new Map<string, ClientIndexEntry[]>();
+
+    const indexClient = (id: string, cData: Record<string, unknown>) => {
+      const entry: ClientIndexEntry = { id, data: cData };
+      const repScopeKey = String(cData.repId || '') || normalizeArabicLookup(cData.repName);
+      const code = normalizeArabicLookup(cData.accountCode);
+      const cname = normalizeArabicLookup(cData.clientName);
+
+      if (code) {
+        const list = existingByCodeBuckets.get(code) || [];
+        list.push(entry);
+        existingByCodeBuckets.set(code, list);
+        if (repScopeKey) existingByCodeAndRep.set(`${repScopeKey}::${code}`, entry);
+        if (cname) existingByCodeAndName.set(`${code}::${cname}`, entry);
+      }
+      if (cname) {
+        const nList = existingByNameBuckets.get(cname) || [];
+        nList.push(entry);
+        existingByNameBuckets.set(cname, nList);
+        if (repScopeKey) existingByNameAndRep.set(`${repScopeKey}::${cname}`, entry);
+      }
+    };
+
+    for (const cDoc of clientsSnap.docs) {
+      indexClient(cDoc.id, cDoc.data() as Record<string, unknown>);
+    }
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    let unchangedCount = 0;
+    let unlinkedRepRowsCount = 0;
+    const unlinkedRepNamesSet = new Set<string>();
+
+    let batch = db.batch();
+    let batchOps = 0;
+
+    for (const pRow of parsedRows) {
+      const { accountCode, clientName, debtBalanceUsd, repText, supText, accText } = pRow;
+      const repUser = isMeaningfulStaffCell(repText)
+        ? smartMatchStaffUser(repText, repsList)
+        : undefined;
+      const supUser = isMeaningfulStaffCell(supText)
+        ? smartMatchStaffUser(supText, supsList)
+        : undefined;
+      const accUser = isMeaningfulStaffCell(accText)
+        ? smartMatchStaffUser(accText, accsList)
+        : undefined;
 
       const resolvedRepId = repUser ? repUser.id : '';
       const resolvedRepName = repUser
         ? repUser.fullName
-        : repText.trim().slice(0, 120) || 'غير محدد';
-      const resolvedSupId = supUser
-        ? supUser.id
-        : repUser?.supervisorId || null;
-      const resolvedAccId = accUser
-        ? accUser.id
-        : repUser?.accountantId || null;
+        : isMeaningfulStaffCell(repText)
+        ? cleanExcelStaffDisplayName(repText)
+        : 'غير محدد';
+      const resolvedSupId = supUser ? supUser.id : repUser?.supervisorId || null;
+      const resolvedAccId = accUser ? accUser.id : repUser?.accountantId || null;
 
       if (!repUser) {
         unlinkedRepRowsCount += 1;
-        if (resolvedRepName) unlinkedRepNamesSet.add(resolvedRepName);
+        if (resolvedRepName && resolvedRepName !== 'غير محدد') {
+          unlinkedRepNamesSet.add(resolvedRepName);
+        }
       }
 
-      const debtBalanceUsd = parseExcelDebtNumber(row.getCell(colDebt));
       const repScopeKey = resolvedRepId || normalizeArabicLookup(resolvedRepName);
       const normCode = normalizeArabicLookup(accountCode);
       const normClientName = normalizeArabicLookup(clientName);
 
+      const codeBucket = normCode ? existingByCodeBuckets.get(normCode) : undefined;
+      const uniqueCodeMatch = codeBucket && codeBucket.length === 1 ? codeBucket[0] : undefined;
+      const nameBucket = normClientName ? existingByNameBuckets.get(normClientName) : undefined;
+      const uniqueNameMatch = !normCode && nameBucket && nameBucket.length === 1 ? nameBucket[0] : undefined;
+
       const matched =
         (normCode && repScopeKey ? existingByCodeAndRep.get(`${repScopeKey}::${normCode}`) : undefined) ||
-        (normCode ? existingByCodeGlobal.get(normCode) : undefined) ||
-        (repScopeKey ? existingByNameAndRep.get(`${repScopeKey}::${normClientName}`) : undefined);
+        (normCode && normClientName ? existingByCodeAndName.get(`${normCode}::${normClientName}`) : undefined) ||
+        uniqueCodeMatch ||
+        (repScopeKey && normClientName ? existingByNameAndRep.get(`${repScopeKey}::${normClientName}`) : undefined) ||
+        uniqueNameMatch;
 
       if (matched) {
-        const ref = db.collection('clients').doc(matched.id);
+        const existingCode = String(matched.data.accountCode || '');
+        const existingClientName = String(matched.data.clientName || '');
+        const existingDebt = Number(matched.data.debtBalanceUsd) || 0;
         const existingRepId = String(matched.data.repId || '');
+        const existingRepName = String(matched.data.repName || '');
         const existingSupId =
           typeof matched.data.supervisorId === 'string' && matched.data.supervisorId
             ? matched.data.supervisorId
@@ -2678,17 +3380,48 @@ app.post(
           typeof matched.data.accountantId === 'string' && matched.data.accountantId
             ? matched.data.accountantId
             : null;
+        const existingGov = String(matched.data.governorate || '');
 
-        batch.update(ref, {
-          accountCode: accountCode || String(matched.data.accountCode || ''),
+        const nextCode = accountCode || existingCode;
+        const nextRepId = resolvedRepId || existingRepId;
+        const nextRepName = resolvedRepId
+          ? resolvedRepName
+          : resolvedRepName !== 'غير محدد'
+          ? resolvedRepName
+          : existingRepName || 'غير محدد';
+        const nextSupId = resolvedSupId ?? existingSupId;
+        const nextAccId = resolvedAccId ?? existingAccId;
+        const nextGov = existingGov || repUser?.governorate || supUser?.governorate || '';
+
+        const hasChanges =
+          nextCode !== existingCode ||
+          clientName !== existingClientName ||
+          Math.abs(debtBalanceUsd - existingDebt) > 0.005 ||
+          nextRepId !== existingRepId ||
+          nextRepName !== existingRepName ||
+          nextSupId !== existingSupId ||
+          nextAccId !== existingAccId ||
+          nextGov !== existingGov;
+
+        if (!hasChanges) {
+          unchangedCount += 1;
+          continue;
+        }
+
+        const ref = db.collection('clients').doc(matched.id);
+        const updatePayload = {
+          accountCode: nextCode,
           clientName,
           debtBalanceUsd,
-          repId: resolvedRepId || existingRepId,
-          repName: resolvedRepId ? resolvedRepName : (resolvedRepName || String(matched.data.repName || '')),
-          supervisorId: resolvedSupId ?? existingSupId,
-          accountantId: resolvedAccId ?? existingAccId,
+          repId: nextRepId,
+          repName: nextRepName,
+          supervisorId: nextSupId,
+          accountantId: nextAccId,
+          governorate: nextGov,
           updatedAt: now,
-        });
+        };
+        batch.update(ref, updatePayload);
+        Object.assign(matched.data, updatePayload);
         updatedCount += 1;
       } else {
         const newId = `cli_imp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -2714,12 +3447,7 @@ app.post(
         };
         const ref = db.collection('clients').doc(newId);
         batch.set(ref, newClient);
-        const entry = { id: newId, data: newClient as unknown as Record<string, unknown> };
-        if (normCode) {
-          existingByCodeGlobal.set(normCode, entry);
-          if (repScopeKey) existingByCodeAndRep.set(`${repScopeKey}::${normCode}`, entry);
-        }
-        if (repScopeKey) existingByNameAndRep.set(`${repScopeKey}::${normClientName}`, entry);
+        indexClient(newId, newClient as unknown as Record<string, unknown>);
         createdCount += 1;
       }
 
@@ -2739,9 +3467,11 @@ app.post(
       ok: true,
       createdCount,
       updatedCount,
+      unchangedCount,
       skippedCount,
       unlinkedRepRowsCount,
       unlinkedRepNames: Array.from(unlinkedRepNamesSet).slice(0, 30),
+      autoCreatedUsers,
       warnings: warnings.slice(0, 20),
     });
   })
@@ -2917,6 +3647,12 @@ function mapLegacyReportToJourney(
     supervisorNotes: r.supervisorNotes || '',
     reviewedBy: r.reviewedBy || '',
     reviewedAtIso: toIsoString(r.reviewedAtIso, ''),
+    editApprovalStatus: 'none' as const,
+    editRequestNote: '',
+    editRequestedAtIso: '',
+    editApprovedBy: '',
+    editApprovedAtIso: '',
+    editApprovalNote: '',
     isLegacyReport: true,
     createdAt: toIsoString(r.createdAt, visitedAtIso),
     updatedAt: toIsoString(r.updatedAt, visitedAtIso),
@@ -2950,6 +3686,17 @@ function mapJourneyDoc(j: JourneyDoc, staffNameMap: Map<string, string>) {
     supervisorNotes: j.supervisorNotes || '',
     reviewedBy: j.reviewedBy || '',
     reviewedAtIso: toIsoString(j.reviewedAtIso, ''),
+    editApprovalStatus:
+      j.editApprovalStatus === 'requested' ||
+      j.editApprovalStatus === 'approved' ||
+      j.editApprovalStatus === 'rejected'
+        ? j.editApprovalStatus
+        : ('none' as const),
+    editRequestNote: j.editRequestNote || '',
+    editRequestedAtIso: toIsoString(j.editRequestedAtIso, ''),
+    editApprovedBy: j.editApprovedBy || '',
+    editApprovedAtIso: toIsoString(j.editApprovedAtIso, ''),
+    editApprovalNote: j.editApprovalNote || '',
     isLegacyReport: false,
     createdAt: toIsoString(j.createdAt, j.startedAtIso),
     updatedAt: toIsoString(j.updatedAt, j.endedAtIso),
@@ -3574,6 +4321,325 @@ app.patch(
     );
 
     res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/journeys/:id/edit-request',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const journeyId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const jRef = db.collection('journeys').doc(journeyId);
+    const jSnap = await jRef.get();
+    if (!jSnap.exists) {
+      res.status(404).json({ error: 'الرحلة غير موجودة أو هي تقرير قديم غير قابل للتعديل.' });
+      return;
+    }
+    const j = jSnap.data() as JourneyDoc;
+    if (j.repId !== me.id) {
+      res.status(403).json({ error: 'يمكن فقط لصاحب الرحلة إرسال طلب تعديل.' });
+      return;
+    }
+
+    const note =
+      typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
+    const now = new Date().toISOString();
+
+    await jRef.update({
+      editApprovalStatus: 'requested',
+      editRequestNote: note,
+      editRequestedAtIso: now,
+      editApprovedBy: '',
+      editApprovedAtIso: '',
+      editApprovalNote: '',
+      updatedAt: now,
+    });
+
+    const targetAccountantId = j.accountantId || me.accountantId || null;
+    if (targetAccountantId && targetAccountantId !== me.id) {
+      await addNotification(
+        db,
+        targetAccountantId,
+        `طلب تعديل رحلة (${j.tripCode})`,
+        `طلب المندوب ${me.fullName} الموافقة على تعديل الرحلة (${j.tripCode})${
+          note ? `: ${note}` : '.'
+        }`,
+        'journey_edit_request',
+        journeyId
+      );
+    } else {
+      const adminsSnap = await db.collection('users').where('role', '==', 'admin').get();
+      await Promise.all(
+        adminsSnap.docs.map((adm) =>
+          addNotification(
+            db,
+            adm.id,
+            `طلب تعديل رحلة (${j.tripCode})`,
+            `طلب المندوب ${me.fullName} الموافقة على تعديل الرحلة (${j.tripCode}) (لا يوجد محاسب مشرف مرتبط)${
+              note ? `: ${note}` : '.'
+            }`,
+            'journey_edit_request',
+            journeyId
+          )
+        )
+      );
+    }
+
+    res.json({ ok: true });
+  })
+);
+
+app.patch(
+  '/api/journeys/:id/edit-request',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const journeyId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const jRef = db.collection('journeys').doc(journeyId);
+    const jSnap = await jRef.get();
+    if (!jSnap.exists) {
+      res.status(404).json({ error: 'الرحلة غير موجودة.' });
+      return;
+    }
+    const j = jSnap.data() as JourneyDoc;
+
+    const allowed =
+      me.role === 'admin' || (me.role === 'accountant' && j.accountantId === me.id);
+    if (!allowed) {
+      res.status(403).json({
+        error: 'فقط المحاسب المشرف المرتبط أو مدير النظام يمكنه الموافقة على طلب التعديل.',
+      });
+      return;
+    }
+
+    const decision: 'approved' | 'rejected' =
+      req.body?.decision === 'approved' ? 'approved' : 'rejected';
+    const note =
+      typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
+    const now = new Date().toISOString();
+
+    await jRef.update({
+      editApprovalStatus: decision,
+      editApprovedBy: me.fullName,
+      editApprovedAtIso: now,
+      editApprovalNote: note,
+      updatedAt: now,
+    });
+
+    const title =
+      decision === 'approved'
+        ? `تمت الموافقة على تعديل الرحلة (${j.tripCode})`
+        : `تم رفض طلب تعديل الرحلة (${j.tripCode})`;
+    const bodyText =
+      decision === 'approved'
+        ? `وافق ${me.fullName} على طلب تعديل رحلتك (${j.tripCode}). يمكنك الدخول الآن وتعديل البيانات وحفظها.${
+            note ? ` ملاحظة: ${note}` : ''
+          }`
+        : `تم رفض طلب تعديل رحلتك (${j.tripCode}) من قبل ${me.fullName}.${
+            note ? ` السبب: ${note}` : ''
+          }`;
+
+    await addNotification(db, j.repId, title, bodyText, 'journey_edit_response', journeyId);
+
+    res.json({ ok: true });
+  })
+);
+
+app.patch(
+  '/api/journeys/:id',
+  requireAuth,
+  requireActive,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const me = req.authUser!;
+    const journeyId = String(req.params.id || '').trim();
+    const db = getDb();
+
+    const jRef = db.collection('journeys').doc(journeyId);
+    const jSnap = await jRef.get();
+    if (!jSnap.exists) {
+      res.status(404).json({ error: 'الرحلة غير موجودة أو هي تقرير قديم غير قابل للتعديل.' });
+      return;
+    }
+    const existing = jSnap.data() as JourneyDoc;
+    const isApprovedRep = existing.repId === me.id && existing.editApprovalStatus === 'approved';
+    const allowed = me.role === 'admin' || isApprovedRep;
+
+    if (!allowed) {
+      res.status(403).json({
+        error: 'لا يمكن تعديل الرحلة قبل الحصول على موافقة المحاسب المشرف المرتبط.',
+      });
+      return;
+    }
+
+    const body = req.body || {};
+    const governorate =
+      typeof body.governorate === 'string' && body.governorate.trim()
+        ? body.governorate.trim().slice(0, 40)
+        : existing.governorate || 'دمشق';
+
+    const existingEventsMap = new Map<string, JourneyEventDoc>();
+    for (const ev of Array.isArray(existing.events) ? existing.events : []) {
+      existingEventsMap.set(ev.id, ev);
+    }
+
+    const validEventTypes = [
+      'idle_stop',
+      'active_movement',
+      'marketing_task',
+      'service',
+      'personal_movement',
+    ] as const;
+    const validTxTypes = ['cash_sale', 'credit_sale', 'cash_receipt'] as const;
+    const validServiceTypes = ['transfer', 'conversion', 'maintenance', 'other'] as const;
+
+    const rawEvents = Array.isArray(body.events)
+      ? body.events.slice(0, 120)
+      : Array.isArray(existing.events)
+      ? existing.events
+      : [];
+
+    const events: JourneyEventDoc[] = [];
+    let audioCount = (existing.startVoiceMedia ? 1 : 0) + (existing.endVoiceMedia ? 1 : 0);
+    let photoCount = 0;
+    let videoCount = 0;
+    let gpsCount = (existing.startPoint?.hasGps ? 1 : 0) + (existing.endPoint?.hasGps ? 1 : 0);
+
+    for (const rawEv of rawEvents) {
+      if (!rawEv || typeof rawEv !== 'object') continue;
+      const evObj = rawEv as Record<string, unknown>;
+      const evId =
+        typeof evObj.id === 'string'
+          ? evObj.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 100)
+          : `evt_${events.length + 1}`;
+      const prev = existingEventsMap.get(evId);
+
+      const evType = validEventTypes.includes(evObj.type as (typeof validEventTypes)[number])
+        ? (evObj.type as JourneyEventDoc['type'])
+        : prev?.type || 'idle_stop';
+
+      const gps = sanitizeGpsPoint(evObj, prev?.timestampIso || existing.startedAtIso);
+      if (gps.hasGps) gpsCount += 1;
+
+      const voiceMedia = prev?.voiceMedia ?? sanitizeMediaRef(evObj.voiceMedia, 'voice');
+      if (voiceMedia) audioCount += 1;
+
+      const photoMedia = prev?.photoMedia || [];
+      photoCount += photoMedia.length;
+
+      const videoMedia = prev?.videoMedia ?? sanitizeMediaRef(evObj.videoMedia, 'video');
+      if (videoMedia) videoCount += 1;
+
+      const rawTx = Array.isArray(evObj.transactions) ? evObj.transactions.slice(0, 5) : [];
+      const transactions: NonNullable<JourneyEventDoc['transactions']> = [];
+      for (const t of rawTx) {
+        if (!t || typeof t !== 'object') continue;
+        const tObj = t as Record<string, unknown>;
+        if (!validTxTypes.includes(tObj.type as (typeof validTxTypes)[number])) continue;
+        const currency = tObj.currency === 'USD' ? 'USD' : 'SYP';
+        const amt = Math.max(0, Math.min(1000000000, Number(tObj.amount) || 0));
+        transactions.push({
+          type: tObj.type as 'cash_sale' | 'credit_sale' | 'cash_receipt',
+          amount: currency === 'USD' ? Math.round(amt * 100) / 100 : Math.round(amt),
+          currency,
+        });
+      }
+
+      const serviceType = validServiceTypes.includes(
+        evObj.serviceType as (typeof validServiceTypes)[number]
+      )
+        ? (evObj.serviceType as JourneyEventDoc['serviceType'])
+        : prev?.serviceType;
+
+      events.push({
+        id: evId,
+        type: evType,
+        timestampIso: gps.timestampIso,
+        hasGps: gps.hasGps,
+        gpsLat: gps.gpsLat,
+        gpsLng: gps.gpsLng,
+        gpsAccuracy: gps.gpsAccuracy,
+        notes: typeof evObj.notes === 'string' ? evObj.notes.trim().slice(0, 1500) : '',
+        ...(typeof evObj.clientId === 'string' && evObj.clientId
+          ? { clientId: evObj.clientId.slice(0, 128) }
+          : {}),
+        ...(typeof evObj.clientAccountCode === 'string' && evObj.clientAccountCode
+          ? { clientAccountCode: evObj.clientAccountCode.trim().slice(0, 60) }
+          : {}),
+        ...(typeof evObj.clientName === 'string' && evObj.clientName
+          ? { clientName: evObj.clientName.trim().slice(0, 120) }
+          : {}),
+        ...(typeof evObj.clientType === 'string' && evObj.clientType
+          ? { clientType: evObj.clientType.trim().slice(0, 40) }
+          : {}),
+        ...(typeof evObj.clientTypeCustom === 'string' && evObj.clientTypeCustom
+          ? { clientTypeCustom: evObj.clientTypeCustom.trim().slice(0, 60) }
+          : {}),
+        ...(typeof evObj.clientPhone === 'string' && evObj.clientPhone
+          ? { clientPhone: evObj.clientPhone.trim().slice(0, 30) }
+          : {}),
+        ...(typeof evObj.governorate === 'string' && evObj.governorate
+          ? { governorate: evObj.governorate.trim().slice(0, 40) }
+          : {}),
+        ...(typeof evObj.area === 'string' && evObj.area
+          ? { area: evObj.area.trim().slice(0, 140) }
+          : {}),
+        ...(transactions.length > 0 ? { transactions } : {}),
+        ...(serviceType ? { serviceType } : {}),
+        ...(typeof evObj.serviceTypeCustom === 'string' && evObj.serviceTypeCustom
+          ? { serviceTypeCustom: evObj.serviceTypeCustom.trim().slice(0, 100) }
+          : {}),
+        voiceMedia,
+        photoMedia,
+        videoMedia,
+      });
+    }
+
+    const now = new Date().toISOString();
+    await jRef.update({
+      governorate,
+      events,
+      eventCount: events.length,
+      audioCount,
+      photoCount,
+      videoCount,
+      gpsCount,
+      reviewStatus: 'pending',
+      editApprovalStatus: 'none',
+      updatedAt: now,
+    });
+
+    const notifyTargets = new Set<string>();
+    if (existing.supervisorId && existing.supervisorId !== me.id) {
+      notifyTargets.add(existing.supervisorId);
+    }
+    if (existing.accountantId && existing.accountantId !== me.id) {
+      notifyTargets.add(existing.accountantId);
+    }
+    for (const targetUid of notifyTargets) {
+      await addNotification(
+        db,
+        targetUid,
+        `تم تعديل الرحلة (${existing.tripCode})`,
+        `قام ${me.fullName} بتحديث بيانات الرحلة (${existing.tripCode}) بعد الموافقة على التعديل.`,
+        'journey_updated',
+        journeyId
+      );
+    }
+
+    const updatedSnap = await jRef.get();
+    const staffNameMap = new Map<string, string>();
+    const updatedDoc = updatedSnap.data() as JourneyDoc;
+    if (updatedDoc.supervisorId) await resolveUserName(db, updatedDoc.supervisorId, staffNameMap);
+    if (updatedDoc.accountantId) await resolveUserName(db, updatedDoc.accountantId, staffNameMap);
+
+    res.json({ ok: true, journey: mapJourneyDoc(updatedDoc, staffNameMap) });
   })
 );
 

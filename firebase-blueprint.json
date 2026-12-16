@@ -91,6 +91,12 @@
         "supervisorNotes": { "type": "string", "maxLength": 1000 },
         "reviewedBy": { "type": "string", "maxLength": 128 },
         "reviewedAtIso": { "type": "string", "maxLength": 40 },
+        "editApprovalStatus": { "type": "string", "enum": ["none", "requested", "approved", "rejected"] },
+        "editRequestNote": { "type": "string", "maxLength": 500 },
+        "editRequestedAtIso": { "type": "string", "maxLength": 40 },
+        "editApprovedBy": { "type": "string", "maxLength": 128 },
+        "editApprovedAtIso": { "type": "string", "maxLength": 40 },
+        "editApprovalNote": { "type": "string", "maxLength": 500 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
