@@ -378,7 +378,12 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({
       }
     }
 
-    return Array.from(map.values()).sort((a, b) => a.repName.localeCompare(b.repName, 'ar'));
+    return Array.from(map.values())
+      .map((grp) => ({
+        ...grp,
+        totalDebtUsd: Math.round(grp.totalDebtUsd * 100) / 100,
+      }))
+      .sort((a, b) => a.repName.localeCompare(b.repName, 'ar'));
   }, [filteredClients, repNameById]);
 
   const setAllClientGroupsExpanded = (expand: boolean) => {

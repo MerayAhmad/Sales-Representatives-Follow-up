@@ -94,7 +94,10 @@ export const RepClientsManager: React.FC<RepClientsManagerProps> = ({
   }, [clients, search, typeFilter]);
 
   const totalDebtUsd = useMemo(
-    () => filteredClients.reduce((sum, c) => sum + (Number(c.debtBalanceUsd) || 0), 0),
+    () =>
+      Math.round(
+        filteredClients.reduce((sum, c) => sum + (Number(c.debtBalanceUsd) || 0), 0) * 100
+      ) / 100,
     [filteredClients]
   );
 

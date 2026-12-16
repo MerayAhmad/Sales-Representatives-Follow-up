@@ -2715,15 +2715,14 @@ function smartMatchStaffUser(rawText: string, candidates: UserDoc[]): UserDoc | 
     if (exactStrippedMatches.length === 1) return exactStrippedMatches[0];
   }
 
-  // 3. Token-subset match: all meaningful tokens of user's fullName appear inside stripped/normRaw
+  // 3. Token-subset match: require at least 2 tokens so single-word names (e.g. "أحمد") don't swallow multiple reps
   const hayTokens = new Set((stripped || normRaw).split(/[^a-z0-9\u0621-\u064a]+/).filter(Boolean));
   const tokenMatches = candidates.filter((u) => {
     const candClean = stripErpStaffDecorations(u.fullName) || normalizeArabicLookup(u.fullName);
     const candTokens = candClean
       .split(/[^a-z0-9\u0621-\u064a]+/)
       .filter((t) => t.length >= 2);
-    if (candTokens.length === 0) return false;
-    if (candTokens.length === 1 && candTokens[0].length < 4) return false;
+    if (candTokens.length < 2) return false;
     return candTokens.every((t) => hayTokens.has(t));
   });
 
@@ -2742,6 +2741,12 @@ function extractExcelCellText(cell: ExcelJS.Cell): string {
   }
   if (typeof val === 'object') {
     if ('result' in val && val.result !== undefined && val.result !== null) {
+      if (val.result instanceof Date) {
+        return val.result.toISOString();
+      }
+      if (typeof val.result === 'object' && 'error' in val.result) {
+        return '';
+      }
       return String(val.result).trim();
     }
     if ('text' in val && typeof val.text === 'string') {
@@ -2750,6 +2755,13 @@ function extractExcelCellText(cell: ExcelJS.Cell): string {
     if ('richText' in val && Array.isArray(val.richText)) {
       return val.richText.map((rt) => String(rt.text || '')).join('').trim();
     }
+    if ('error' in val) {
+      return '';
+    }
+    if (typeof cell.text === 'string' && cell.text.trim() && !cell.text.includes('[object')) {
+      return cell.text.trim();
+    }
+    return '';
   }
   return String(val).trim();
 }
@@ -2891,15 +2903,20 @@ function parseExcelDebtNumber(cell: ExcelJS.Cell): number {
   let text = toAsciiDigits(extractExcelCellText(cell));
   if (!text) return 0;
 
-  text = text.replace(/\u00A0/g, ' ').trim();
+  // Strip invisible Unicode bidi/formatting marks, BOM, NBSP, and currency markers BEFORE parenthesis detection
+  text = text
+    .replace(/[\u00A0\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, ' ')
+    .replace(/(usd|syp|ل\.س|ل س|دولار|ليرة|\$)/gi, '')
+    .trim();
+
   const isParenNegative = /^\(.*\)$/.test(text);
   const hasTrailingMinus = /-$/.test(text);
   if (isParenNegative) text = text.slice(1, -1).trim();
   if (hasTrailingMinus) text = `-${text.slice(0, -1).trim()}`;
 
-  // Convert Arabic decimal/thousands marks before stripping currency symbols (never strip ASCII '.')
+  // Convert Arabic decimal/thousands marks before stripping remaining formatting characters
   text = text.replace(/٫/g, '.').replace(/٬/g, ',');
-  text = text.replace(/(usd|syp|ل\.س|ل س|دولار|ليرة|[()$])/gi, '').replace(/\s+/g, '');
+  text = text.replace(/[()]/g, '').replace(/\s+/g, '');
 
   // Keep only digits, sign, comma, and dot
   text = text.replace(/[^0-9.,+-]/g, '');
@@ -2933,6 +2950,44 @@ function parseExcelDebtNumber(cell: ExcelJS.Cell): number {
   if (!Number.isFinite(num)) return 0;
   const signed = (isParenNegative || hasTrailingMinus) && num > 0 ? -num : num;
   return Math.round(signed * 100) / 100;
+}
+
+function parseCsvRows(csvText: string): string[][] {
+  const cleaned = csvText.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '"') {
+      if (inQuotes && cleaned[i + 1] === '"') {
+        cell += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      row.push(cell);
+      cell = '';
+    } else if ((ch === '\n' || ch === '\r') && !inQuotes) {
+      if (ch === '\r' && cleaned[i + 1] === '\n') i += 1;
+      row.push(cell);
+      if (row.some((c) => c.trim() !== '')) {
+        rows.push(row);
+      }
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  row.push(cell);
+  if (row.some((c) => c.trim() !== '')) {
+    rows.push(row);
+  }
+  return rows;
 }
 
 app.get(
@@ -3015,18 +3070,34 @@ app.post(
       res.status(400).json({ error: 'حجم ملف الإكسيل غير صالح (الحد الأقصى ٥ ميغابايت).' });
       return;
     }
-    // Validate ZIP magic bytes PK\x03\x04 required for .xlsx before in-memory parsing
-    if (buffer[0] !== 0x50 || buffer[1] !== 0x4b || buffer[2] !== 0x03 || buffer[3] !== 0x04) {
-      res.status(400).json({ error: 'صيغة الملف غير مدعومة، يرجى استخدام قالب .xlsx الرسمي.' });
-      return;
-    }
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : '';
+    const isZipXlsx =
+      buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04;
+    const isCsvFile = fileName.toLowerCase().endsWith('.csv') || !isZipXlsx;
 
     const workbook = new ExcelJS.Workbook();
-    try {
-      await workbook.xlsx.load(buffer as unknown as Parameters<typeof workbook.xlsx.load>[0]);
-    } catch {
-      res.status(400).json({ error: 'تعذر قراءة ملف الإكسيل. تأكد من سلامة الملف.' });
-      return;
+    if (isZipXlsx) {
+      try {
+        await workbook.xlsx.load(buffer as unknown as Parameters<typeof workbook.xlsx.load>[0]);
+      } catch {
+        res.status(400).json({ error: 'تعذر قراءة ملف الإكسيل. تأكد من سلامة الملف.' });
+        return;
+      }
+    } else if (isCsvFile) {
+      const text = buffer.toString('utf8');
+      if (!text.includes(',') || text.includes('\u0000')) {
+        res.status(400).json({ error: 'صيغة الملف غير مدعومة، يرجى استخدام قالب .xlsx أو .csv الرسمي.' });
+        return;
+      }
+      const csvRows = parseCsvRows(text);
+      if (csvRows.length < 2) {
+        res.status(400).json({ error: 'ملف CSV فارغ أو لا يحتوي على صفوف بيانات.' });
+        return;
+      }
+      const csvSheet = workbook.addWorksheet('CSV');
+      for (const r of csvRows) {
+        csvSheet.addRow(r);
+      }
     }
 
     const sheet = workbook.worksheets[0];

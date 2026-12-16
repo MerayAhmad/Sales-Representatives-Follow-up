@@ -288,7 +288,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         });
       }
     }
-    return Array.from(map.values()).sort((a, b) => a.repName.localeCompare(b.repName, 'ar'));
+    return Array.from(map.values())
+      .map((grp) => ({
+        ...grp,
+        totalDebtUsd: Math.round(grp.totalDebtUsd * 100) / 100,
+      }))
+      .sort((a, b) => a.repName.localeCompare(b.repName, 'ar'));
   }, [filteredClients, userNameById]);
 
   const filteredJourneys = useMemo(() => {
@@ -728,7 +733,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       <input
         ref={excelInputRef}
         type="file"
-        accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
         onChange={handleExcelFileSelected}
         className="hidden"
       />
