@@ -513,7 +513,8 @@ async function resolveUserName(
     return nameCache.get(userId) || '';
   }
   const snap = await db.collection('users').doc(userId).get();
-  const name = snap.exists ? String(snap.data()?.fullName || '') : '';
+  const rawName = snap.exists ? String(snap.data()?.fullName || '') : '';
+  const name = rawName.includes('[object') ? '' : rawName;
   if (nameCache) nameCache.set(userId, name);
   return name;
 }
@@ -1225,9 +1226,15 @@ app.get(
       role: u.role,
       status: u.status,
       supervisorId: u.supervisorId || null,
-      supervisorName: u.supervisorId ? staffNameMap.get(u.supervisorId) || '' : '',
+      supervisorName:
+        u.supervisorId && !(staffNameMap.get(u.supervisorId) || '').includes('[object')
+          ? staffNameMap.get(u.supervisorId) || ''
+          : '',
       accountantId: u.accountantId || null,
-      accountantName: u.accountantId ? staffNameMap.get(u.accountantId) || '' : '',
+      accountantName:
+        u.accountantId && !(staffNameMap.get(u.accountantId) || '').includes('[object')
+          ? staffNameMap.get(u.accountantId) || ''
+          : '',
       unreadNotifications: 0,
       reportCount: reportCounts.get(u.id) || 0,
       clientCount: clientCounts.get(u.id) || 0,
@@ -1749,15 +1756,20 @@ function mapClientDoc(c: Record<string, unknown>, docId: string, staffNameMap: M
       ? 'breeder'
       : 'pharmacy';
 
+  const rawSupName = supervisorId ? staffNameMap.get(supervisorId) || '' : '';
+  const safeSupName = rawSupName.includes('[object') ? '' : rawSupName;
+  const rawAccName = accountantId ? staffNameMap.get(accountantId) || '' : '';
+  const safeAccName = rawAccName.includes('[object') ? '' : rawAccName;
+
   return {
     id: docId,
     accountCode: String(c.accountCode || ''),
     repId: String(c.repId || ''),
     repName: String(c.repName || ''),
-    supervisorId,
-    supervisorName: supervisorId ? staffNameMap.get(supervisorId) || '' : '',
-    accountantId,
-    accountantName: accountantId ? staffNameMap.get(accountantId) || '' : '',
+    supervisorId: safeSupName ? supervisorId : null,
+    supervisorName: safeSupName,
+    accountantId: safeAccName ? accountantId : null,
+    accountantName: safeAccName,
     clientName: String(c.clientName || ''),
     clientType,
     clientTypeCustom: typeof c.clientTypeCustom === 'string' ? c.clientTypeCustom : '',
@@ -2715,15 +2727,16 @@ function smartMatchStaffUser(rawText: string, candidates: UserDoc[]): UserDoc | 
     if (exactStrippedMatches.length === 1) return exactStrippedMatches[0];
   }
 
-  // 3. Token-subset match: require at least 2 tokens so single-word names (e.g. "أحمد") don't swallow multiple reps
+  // 3. Token-subset match: require at least 2 DISTINCT tokens so single-word or repeated-word names (e.g. "أحمد" or "علي علي") don't swallow other reps (e.g. "ابراهيم علي")
   const hayTokens = new Set((stripped || normRaw).split(/[^a-z0-9\u0621-\u064a]+/).filter(Boolean));
   const tokenMatches = candidates.filter((u) => {
     const candClean = stripErpStaffDecorations(u.fullName) || normalizeArabicLookup(u.fullName);
     const candTokens = candClean
       .split(/[^a-z0-9\u0621-\u064a]+/)
       .filter((t) => t.length >= 2);
-    if (candTokens.length < 2) return false;
-    return candTokens.every((t) => hayTokens.has(t));
+    const uniqueCandTokens = Array.from(new Set(candTokens));
+    if (uniqueCandTokens.length < 2) return false;
+    return uniqueCandTokens.every((t) => hayTokens.has(t));
   });
 
   if (tokenMatches.length === 1) return tokenMatches[0];
@@ -2734,7 +2747,8 @@ function extractExcelCellText(cell: ExcelJS.Cell): string {
   const val = cell.value;
   if (val === null || val === undefined) return '';
   if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
-    return String(val).trim();
+    const out = String(val).trim();
+    return out.includes('[object') ? '' : out;
   }
   if (val instanceof Date) {
     return val.toISOString();
@@ -2744,10 +2758,21 @@ function extractExcelCellText(cell: ExcelJS.Cell): string {
       if (val.result instanceof Date) {
         return val.result.toISOString();
       }
-      if (typeof val.result === 'object' && 'error' in val.result) {
+      if (typeof val.result === 'object') {
+        if ('error' in val.result) return '';
+        if ('text' in val.result && typeof (val.result as { text?: unknown }).text === 'string') {
+          return String((val.result as { text: string }).text).trim();
+        }
+        if ('richText' in val.result && Array.isArray((val.result as { richText?: unknown[] }).richText)) {
+          return (val.result as { richText: Array<{ text?: unknown }> }).richText
+            .map((rt) => String(rt.text || ''))
+            .join('')
+            .trim();
+        }
         return '';
       }
-      return String(val.result).trim();
+      const resStr = String(val.result).trim();
+      return resStr.includes('[object') ? '' : resStr;
     }
     if ('text' in val && typeof val.text === 'string') {
       return val.text.trim();
@@ -2763,7 +2788,8 @@ function extractExcelCellText(cell: ExcelJS.Cell): string {
     }
     return '';
   }
-  return String(val).trim();
+  const fallback = String(val).trim();
+  return fallback.includes('[object') ? '' : fallback;
 }
 
 const ARABIC_TO_LATIN_MAP: Record<string, string> = {
@@ -2806,8 +2832,9 @@ const ARABIC_TO_LATIN_MAP: Record<string, string> = {
 };
 
 function isMeaningfulStaffCell(rawText: string): boolean {
+  if (!rawText || rawText.includes('[object')) return false;
   const norm = normalizeArabicLookup(rawText);
-  if (!norm) return false;
+  if (!norm || norm === 'object object') return false;
   const cleaned = stripErpStaffDecorations(rawText)
     .replace(/[^a-z\u0621-\u064a\s]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -2823,6 +2850,7 @@ function isMeaningfulStaffCell(rawText: string): boolean {
     'فارغ',
     'مفرق',
     'عام',
+    'object object',
     'none',
     'null',
     'na',
@@ -3171,12 +3199,18 @@ app.post(
     const users = usersSnap.docs.map((d) =>
       normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
     );
+    const corruptedUsers = users.filter(
+      (u) =>
+        u.fullName.includes('[object') || normalizeArabicLookup(u.fullName) === 'object object'
+    );
+    const corruptedUserIds = new Set(corruptedUsers.map((u) => u.id));
+
     const usedUsernames = new Set<string>(
       users.map((u) => (u.username || '').trim().toLowerCase()).filter(Boolean)
     );
-    const repsList = users.filter((u) => u.role === 'rep');
-    const supsList = users.filter((u) => u.role === 'supervisor');
-    const accsList = users.filter((u) => u.role === 'accountant');
+    const repsList = users.filter((u) => u.role === 'rep' && !corruptedUserIds.has(u.id));
+    const supsList = users.filter((u) => u.role === 'supervisor' && !corruptedUserIds.has(u.id));
+    const accsList = users.filter((u) => u.role === 'accountant' && !corruptedUserIds.has(u.id));
 
     const now = new Date().toISOString();
     const autoCreatedUsers: Array<{
@@ -3191,6 +3225,23 @@ app.post(
       string,
       { supervisorId?: string | null; accountantId?: string | null }
     >();
+
+    // Clear broken links pointing to previously corrupted "[object Object]" placeholder accounts
+    for (const u of users) {
+      if (corruptedUserIds.has(u.id)) continue;
+      const patch: { supervisorId?: string | null; accountantId?: string | null } = {};
+      if (u.supervisorId && corruptedUserIds.has(u.supervisorId)) {
+        patch.supervisorId = null;
+        u.supervisorId = null;
+      }
+      if (u.accountantId && corruptedUserIds.has(u.accountantId)) {
+        patch.accountantId = null;
+        u.accountantId = null;
+      }
+      if (Object.keys(patch).length > 0) {
+        userLinkUpdates.set(u.id, patch);
+      }
+    }
 
     interface ParsedExcelRow {
       rIdx: number;
@@ -3321,8 +3372,13 @@ app.post(
       }
     }
 
-    // Persist any newly created users or rep hierarchy updates first
-    if (newUsersToSave.length > 0 || userLinkUpdates.size > 0) {
+    // Persist any newly created users, rep hierarchy updates, and cleanup of corrupted auto-imported accounts
+    const corruptedAutoUsersToDelete = corruptedUsers.filter((u) => u.id.includes('_imp_'));
+    if (
+      newUsersToSave.length > 0 ||
+      userLinkUpdates.size > 0 ||
+      corruptedAutoUsersToDelete.length > 0
+    ) {
       let uBatch = db.batch();
       let uOps = 0;
       for (const nu of newUsersToSave) {
@@ -3339,6 +3395,15 @@ app.post(
           ...linkPatch,
           updatedAt: now,
         });
+        uOps += 1;
+        if (uOps >= 400) {
+          await uBatch.commit();
+          uBatch = db.batch();
+          uOps = 0;
+        }
+      }
+      for (const cu of corruptedAutoUsersToDelete) {
+        uBatch.delete(db.collection('users').doc(cu.id));
         uOps += 1;
         if (uOps >= 400) {
           await uBatch.commit();
@@ -3441,37 +3506,45 @@ app.post(
         const existingCode = String(matched.data.accountCode || '');
         const existingClientName = String(matched.data.clientName || '');
         const existingDebt = Number(matched.data.debtBalanceUsd) || 0;
-        const existingRepId = String(matched.data.repId || '');
-        const existingRepName = String(matched.data.repName || '');
-        const existingSupId =
+        const rawExistingRepId = String(matched.data.repId || '');
+        const effectiveExistingRepId = corruptedUserIds.has(rawExistingRepId) ? '' : rawExistingRepId;
+        const rawExistingRepName = String(matched.data.repName || '');
+        const effectiveExistingRepName = rawExistingRepName.includes('[object')
+          ? ''
+          : rawExistingRepName;
+        const rawExistingSupId =
           typeof matched.data.supervisorId === 'string' && matched.data.supervisorId
             ? matched.data.supervisorId
             : null;
-        const existingAccId =
+        const effectiveExistingSupId =
+          rawExistingSupId && corruptedUserIds.has(rawExistingSupId) ? null : rawExistingSupId;
+        const rawExistingAccId =
           typeof matched.data.accountantId === 'string' && matched.data.accountantId
             ? matched.data.accountantId
             : null;
+        const effectiveExistingAccId =
+          rawExistingAccId && corruptedUserIds.has(rawExistingAccId) ? null : rawExistingAccId;
         const existingGov = String(matched.data.governorate || '');
 
         const nextCode = accountCode || existingCode;
-        const nextRepId = resolvedRepId || existingRepId;
+        const nextRepId = resolvedRepId || effectiveExistingRepId;
         const nextRepName = resolvedRepId
           ? resolvedRepName
           : resolvedRepName !== 'غير محدد'
           ? resolvedRepName
-          : existingRepName || 'غير محدد';
-        const nextSupId = resolvedSupId ?? existingSupId;
-        const nextAccId = resolvedAccId ?? existingAccId;
+          : effectiveExistingRepName || 'غير محدد';
+        const nextSupId = resolvedSupId ?? effectiveExistingSupId;
+        const nextAccId = resolvedAccId ?? effectiveExistingAccId;
         const nextGov = existingGov || repUser?.governorate || supUser?.governorate || '';
 
         const hasChanges =
           nextCode !== existingCode ||
           clientName !== existingClientName ||
           Math.abs(debtBalanceUsd - existingDebt) > 0.005 ||
-          nextRepId !== existingRepId ||
-          nextRepName !== existingRepName ||
-          nextSupId !== existingSupId ||
-          nextAccId !== existingAccId ||
+          nextRepId !== rawExistingRepId ||
+          nextRepName !== rawExistingRepName ||
+          nextSupId !== rawExistingSupId ||
+          nextAccId !== rawExistingAccId ||
           nextGov !== existingGov;
 
         if (!hasChanges) {
